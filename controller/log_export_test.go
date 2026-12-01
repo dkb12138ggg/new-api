@@ -146,6 +146,63 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, "primary", all[2]["channel_name"])
 			assert.Contains(t, all[2]["other"], "admin_info")
 			assert.Equal(t, true, all[3]["success"])
+			t.Run("token_usage", verifyUserTokenUsage)
+		})
+	}
+}
+
+func verifyUserTokenUsage(t *testing.T) {
+	location, err := time.LoadLocation("Asia/Kolkata")
+	require.NoError(t, err)
+	year, month, day := time.Now().In(location).Date()
+	today := time.Date(year, month, day, 0, 0, 0, 0, location)
+	for i, log := range []model.Log{
+		{UserId: 10, Type: model.LogTypeConsume, CreatedAt: today.Add(-time.Second).Unix(), PromptTokens: 11, CompletionTokens: 3},
+		{UserId: 10, Type: model.LogTypeConsume, CreatedAt: today.Unix(), PromptTokens: 1_600_000_000, CompletionTokens: 5},
+		{UserId: 10, Type: model.LogTypeConsume, CreatedAt: today.Unix(), PromptTokens: 1_600_000_000, CompletionTokens: 7},
+		{UserId: 10, Type: model.LogTypeError, CreatedAt: today.Unix(), PromptTokens: 800},
+		{UserId: 11, Type: model.LogTypeConsume, CreatedAt: today.Unix(), PromptTokens: 900},
+		{UserId: 10, Type: model.LogTypeConsume, CreatedAt: today.AddDate(0, 0, 1).Unix(), PromptTokens: 600},
+		{UserId: 10, Type: model.LogTypeConsume, CreatedAt: today.AddDate(0, 0, -3).Add(-time.Second).Unix(), PromptTokens: 500},
+	} {
+		log.RequestId = fmt.Sprintf("usage-%d", i)
+		require.NoError(t, model.LOG_DB.Create(&log).Error)
+	}
+	for _, days := range []int{1, 4} {
+		response := callLogHandler(t, GetUserTokenUsage, 10, common.RoleAdminUser, fmt.Sprintf("days=%d&timezone=Asia%%2FKolkata", days))[0]
+		require.Equal(t, true, response["success"], response)
+		rows := response["data"].([]any)
+		require.Len(t, rows, days)
+		assert.Equal(t, map[string]any{"date": today.Format(time.DateOnly), "input_tokens": float64(3_200_000_000), "output_tokens": float64(12)}, rows[days-1])
+		if days == 4 {
+			assert.Equal(t, map[string]any{"date": today.AddDate(0, 0, -1).Format(time.DateOnly), "input_tokens": float64(11), "output_tokens": float64(3)}, rows[2])
+			assert.Equal(t, map[string]any{"date": today.AddDate(0, 0, -3).Format(time.DateOnly), "input_tokens": float64(0), "output_tokens": float64(0)}, rows[0])
+		}
+	}
+}
+
+func TestTokenUsageTimeRange(t *testing.T) {
+	setting := operation_setting.GetLogSetting()
+	previousRange := setting.MaxRangeDays
+	setting.MaxRangeDays = 7
+	t.Cleanup(func() { setting.MaxRangeDays = previousRange })
+	for _, query := range []string{"days=0", "days=8", "days=2&timezone=Local", "days=2&timezone=Invalid/Zone"} {
+		response := callLogHandler(t, GetUserTokenUsage, 10, common.RoleCommonUser, query)[0]
+		assert.Equal(t, false, response["success"], query)
+	}
+}
+
+func TestTokenUsageDayStartAcrossMidnightTransitions(t *testing.T) {
+	for _, tc := range []struct{ zone, date, start string }{
+		{"America/Santiago", "2025-09-07", "2025-09-07T04:00:00Z"}, // skips midnight
+		{"America/Havana", "2025-11-02", "2025-11-02T04:00:00Z"},   // repeats midnight
+	} {
+		t.Run(tc.zone, func(t *testing.T) {
+			location, err := time.LoadLocation(tc.zone)
+			require.NoError(t, err)
+			date, err := time.Parse(time.DateOnly, tc.date)
+			require.NoError(t, err)
+			assert.Equal(t, tc.start, tokenUsageDayStart(date, location).UTC().Format(time.RFC3339))
 		})
 	}
 }

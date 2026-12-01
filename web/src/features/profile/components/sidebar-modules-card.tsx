@@ -93,6 +93,11 @@ export function SidebarModulesCard() {
           description: t('API token management'),
         },
         {
+          key: 'token_usage',
+          title: t('Token Usage'),
+          description: t('Daily and weekly input and output token usage.'),
+        },
+        {
           key: 'log',
           title: t('Usage Logs'),
           description: t('API usage records'),

@@ -106,6 +106,10 @@ export function SidebarModulesSection({
         title: t('Token management'),
         description: t('Create, revoke, and audit API tokens.'),
       },
+      token_usage: {
+        title: t('Token Usage'),
+        description: t('Daily and weekly input and output token usage.'),
+      },
       log: {
         title: t('Usage logs'),
         description: t('Detailed request logs for investigations.'),

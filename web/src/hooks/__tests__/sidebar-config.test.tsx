@@ -202,6 +202,27 @@ describe('audit log sidebar entry', () => {
   })
 })
 
+describe('token usage navigation', () => {
+  it('shows the standalone Token Usage entry for existing sidebar configurations', () => {
+    const { result } = sidebarFor({ console: { enabled: true, log: false } })
+    const items = result.current.flatMap((group) => group.items)
+    expect(items.find((item) => item.title === 'Token Usage')).toMatchObject({
+      url: '/token-usage',
+    })
+  })
+
+  it('hides Token Usage when the personal sidebar setting is disabled', () => {
+    const { result } = sidebarFor(undefined, {
+      console: { enabled: true, token_usage: false },
+    })
+    const titles = result.current
+      .flatMap((group) => group.items)
+      .map((item) => item.title)
+    expect(titles).not.toContain('Token Usage')
+    expect(titles).toContain('Usage Logs')
+  })
+})
+
 describe('model pricing badge', () => {
   function issue(modelName: string, pluginKey: string): ModelPricingIssue {
     return {

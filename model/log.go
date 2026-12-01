@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"time"
 
@@ -688,6 +689,44 @@ type Stat struct {
 	Quota int `json:"quota"`
 	Rpm   int `json:"rpm"`
 	Tpm   int `json:"tpm"`
+}
+
+type TokenUsageBucket struct {
+	DayIndex     int
+	InputTokens  int64
+	OutputTokens int64
+}
+
+// GetUserTokenUsage aggregates consumption logs by ascending local day starts.
+// Passing Unix boundaries keeps the calculation independent of database time zones.
+func GetUserTokenUsage(ctx context.Context, userID int, dayStarts []int64, end int64) ([]TokenUsageBucket, error) {
+	var bucket strings.Builder
+	if len(dayStarts) == 1 {
+		bucket.WriteString("0")
+	} else {
+		bucket.WriteString("CASE")
+		for i := range len(dayStarts) - 1 {
+			bucket.WriteString(" WHEN created_at < ? THEN ")
+			bucket.WriteString(strconv.Itoa(i))
+		}
+		bucket.WriteString(" ELSE ")
+		bucket.WriteString(strconv.Itoa(len(dayStarts) - 1))
+		bucket.WriteString(" END")
+	}
+	args := make([]any, 0, len(dayStarts)-1)
+	for _, start := range dayStarts[1:] {
+		args = append(args, start)
+	}
+	var rows []TokenUsageBucket
+	err := LOG_DB.WithContext(ctx).Model(&Log{}).
+		Where("user_id = ? AND type = ? AND created_at >= ? AND created_at <= ?", userID, LogTypeConsume, dayStarts[0], end).
+		Select(bucket.String()+" AS day_index, COALESCE(SUM(prompt_tokens), 0) AS input_tokens, COALESCE(SUM(completion_tokens), 0) AS output_tokens", args...).
+		Group("day_index").Scan(&rows).Error
+	if err != nil {
+		common.SysError(common.LogText("failed to query log stat: %s", err.Error()))
+		return nil, common.NewMessage("Failed to query statistics")
+	}
+	return rows, nil
 }
 
 func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
