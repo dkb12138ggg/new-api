@@ -17,7 +17,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, screen, within } from '@testing-library/react'
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 
@@ -50,11 +57,12 @@ function renderTokenUsage() {
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   useAuthStore.getState().auth.reset()
   localStorage.clear()
 })
 
-it('switches from daily rows to Monday-based weekly totals using the keyboard', async () => {
+it('switches from Monday-based weeks to calendar months using the keyboard', async () => {
   const request = vi.spyOn(api, 'get').mockImplementation(async (url) => ({
     data: {
       success: true,
@@ -71,13 +79,14 @@ it('switches from daily rows to Monday-based weekly totals using the keyboard', 
   const client = renderTokenUsage()
   try {
     const table = await screen.findByRole('table', { name: 'Token Usage' })
-    expect(within(table).getAllByRole('row')).toHaveLength(4)
+    expect(within(table).getAllByRole('row')).toHaveLength(3)
+    expect(within(table).getByRole('cell', { name: '74' })).toBeTruthy()
 
     const user = userEvent.setup()
-    screen.getByRole('button', { name: 'Daily', pressed: true }).focus()
+    screen.getByRole('button', { name: 'Weekly', pressed: true }).focus()
     await user.keyboard('{ArrowRight} ')
     expect(
-      screen.getByRole('button', { name: 'Weekly', pressed: true })
+      screen.getByRole('button', { name: 'Monthly', pressed: true })
     ).toBeTruthy()
 
     const [, latest, previous] = within(table).getAllByRole('row')
@@ -86,16 +95,132 @@ it('switches from daily rows to Monday-based weekly totals using the keyboard', 
         .getAllByRole('cell')
         .slice(1)
         .map((cell) => cell.textContent)
-    ).toEqual(['60', '14', '74'])
+    ).toEqual(['40', '8', '48'])
     expect(
       within(previous)
         .getAllByRole('cell')
         .slice(1)
         .map((cell) => cell.textContent)
-    ).toEqual(['10', '4', '14'])
+    ).toEqual(['30', '10', '40'])
     expect(
       request.mock.calls.filter(([url]) => url === '/api/log/self/token-usage')
     ).toHaveLength(1)
+  } finally {
+    client.clear()
+  }
+})
+
+it('keeps the date picker open for an invalid range and queries the exact dates when confirmed', async () => {
+  const request = vi.spyOn(api, 'get').mockImplementation(async (url) => ({
+    data: {
+      success: true,
+      data:
+        url === '/api/status'
+          ? { log_max_range_days: 7 }
+          : [{ date: '2024-02-29', input_tokens: 0, output_tokens: 0 }],
+    },
+  }))
+  const client = renderTokenUsage()
+  try {
+    await screen.findByText('No token usage recorded')
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: /^Date Range / }))
+    const start = screen.getByLabelText('Start Date')
+    const end = screen.getByLabelText('End Date')
+    fireEvent.change(start, { target: { value: '2024-02-22' } })
+    fireEvent.change(end, { target: { value: '2024-03-01' } })
+    await user.click(screen.getByRole('button', { name: 'Confirm' }))
+    expect(screen.getByRole('alert').textContent).toContain(
+      'The time range cannot exceed'
+    )
+    expect(start.getAttribute('aria-invalid')).toBe('true')
+    expect(
+      request.mock.calls.filter(([url]) => url === '/api/log/self/token-usage')
+    ).toHaveLength(1)
+
+    fireEvent.change(start, { target: { value: '2024-02-23' } })
+    await user.click(screen.getByRole('button', { name: 'Confirm' }))
+    await screen.findByText('No token usage recorded')
+    expect(request).toHaveBeenLastCalledWith(
+      '/api/log/self/token-usage',
+      expect.objectContaining({
+        params: expect.objectContaining({
+          start_date: '2024-02-23',
+          end_date: '2024-03-01',
+        }),
+      })
+    )
+  } finally {
+    client.clear()
+  }
+})
+
+it.each([{ log_max_range_days: 365 }, {}])(
+  'queries a full leap year with the default range limit (%j)',
+  async (status) => {
+    const request = vi.spyOn(api, 'get').mockImplementation(async (url) => ({
+      data: {
+        success: true,
+        data:
+          url === '/api/status'
+            ? status
+            : [{ date: '2024-01-01', input_tokens: 0, output_tokens: 0 }],
+      },
+    }))
+    const client = renderTokenUsage()
+    try {
+      await screen.findByText('No token usage recorded')
+      const user = userEvent.setup()
+      await user.click(screen.getByRole('button', { name: /^Date Range / }))
+      fireEvent.change(screen.getByLabelText('Start Date'), {
+        target: { value: '2024-01-01' },
+      })
+      fireEvent.change(screen.getByLabelText('End Date'), {
+        target: { value: '2024-12-31' },
+      })
+      await user.click(screen.getByRole('button', { name: 'Confirm' }))
+      expect(request).toHaveBeenLastCalledWith(
+        '/api/log/self/token-usage',
+        expect.objectContaining({
+          params: expect.objectContaining({
+            start_date: '2024-01-01',
+            end_date: '2024-12-31',
+          }),
+        })
+      )
+    } finally {
+      client.clear()
+    }
+  }
+)
+
+it('applies the current-month preset through today', async () => {
+  vi.setSystemTime(new Date(2026, 11, 8, 12))
+  const request = vi.spyOn(api, 'get').mockImplementation(async (url) => ({
+    data: {
+      success: true,
+      data:
+        url === '/api/status'
+          ? { log_max_range_days: 30 }
+          : [{ date: '2026-12-08', input_tokens: 0, output_tokens: 0 }],
+    },
+  }))
+  const client = renderTokenUsage()
+  try {
+    await screen.findByText('No token usage recorded')
+    await userEvent.click(screen.getByRole('button', { name: /^Date Range / }))
+    await userEvent.click(screen.getByRole('button', { name: 'Current month' }))
+    await waitFor(() => {
+      expect(request).toHaveBeenLastCalledWith(
+        '/api/log/self/token-usage',
+        expect.objectContaining({
+          params: expect.objectContaining({
+            start_date: '2026-12-01',
+            end_date: '2026-12-08',
+          }),
+        })
+      )
+    })
   } finally {
     client.clear()
   }
@@ -121,9 +246,12 @@ it('retries a failed request and shows the empty state when no tokens were recor
   const client = renderTokenUsage()
   try {
     expect(await screen.findByRole('button', { name: 'Retry' })).toBeTruthy()
-    expect(
-      screen.getByRole('combobox', { name: 'Date Range' }).textContent
-    ).toContain('Today')
+    const [start, end] =
+      screen
+        .getByRole('button', { name: /^Date Range / })
+        .textContent?.match(/\d{4}-\d{2}-\d{2}/g) ?? []
+    expect(start).toBeTruthy()
+    expect(start).toBe(end)
     await userEvent.click(screen.getByRole('button', { name: 'Retry' }))
     expect(await screen.findByText('No token usage recorded')).toBeTruthy()
     expect(screen.queryByRole('table')).toBeNull()

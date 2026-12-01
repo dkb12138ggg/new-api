@@ -27,6 +27,7 @@ import { VCHART_OPTION } from '@/lib/vchart'
 
 interface TrendChartProps {
   periods: { start: string; input: number; output: number }[]
+  weekly: boolean
 }
 
 export default function TrendChart(props: TrendChartProps) {
@@ -38,7 +39,8 @@ export default function TrendChart(props: TrendChartProps) {
   const spec = useMemo(() => {
     const formatter = new Intl.DateTimeFormat(locale, {
       month: 'short',
-      day: 'numeric',
+      day: props.weekly ? 'numeric' : undefined,
+      year: props.weekly ? undefined : 'numeric',
       timeZone: 'UTC',
     })
     const values = props.periods.flatMap((period) => {
@@ -90,7 +92,7 @@ export default function TrendChart(props: TrendChartProps) {
       theme: resolvedTheme === 'dark' ? 'dark' : 'light',
       background: 'transparent',
     }
-  }, [input, output, locale, props.periods, resolvedTheme])
+  }, [input, output, locale, props.periods, props.weekly, resolvedTheme])
 
   return (
     <div aria-hidden='true' className='h-64 sm:h-80'>

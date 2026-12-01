@@ -27,20 +27,15 @@ import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { SectionPageLayout } from '@/components/layout'
 import { LoadingState } from '@/components/loading-state'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { PanelWrapper } from '@/features/dashboard/components/ui/panel-wrapper'
 import { StatCard } from '@/features/dashboard/components/ui/stat-card'
+import { CompactDateTimeRangePicker } from '@/features/usage-logs/components/compact-date-time-range-picker'
 import { useStatus } from '@/hooks/use-status'
 import { toIntlLocale } from '@/i18n/languages'
 import { api } from '@/lib/api'
-import { formatNumber } from '@/lib/format'
+import dayjs from '@/lib/dayjs'
+import { formatDateStr, formatNumber } from '@/lib/format'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -54,7 +49,6 @@ const dailyUsageSchema = z
     })
   )
   .min(1)
-const PRESETS = [7, 30, 90]
 const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone
 
 type DailyUsage = z.infer<typeof dailyUsageSchema>[number]
@@ -65,7 +59,10 @@ function groupUsage(data: DailyUsage[], weekly: boolean): UsagePeriod[] {
   for (const day of data) {
     // The server already returns local calendar dates. Use UTC only for date arithmetic.
     const previous = periods.at(-1)
-    if (weekly && previous && new Date(day.date).getUTCDay() !== 1) {
+    const startsPeriod = weekly
+      ? new Date(day.date).getUTCDay() === 1
+      : day.date.endsWith('-01')
+    if (previous && !startsPeriod) {
       previous.end = day.date
       previous.input += day.input_tokens
       previous.output += day.output_tokens
@@ -84,27 +81,24 @@ function groupUsage(data: DailyUsage[], weekly: boolean): UsagePeriod[] {
 export function TokenUsage() {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  const [selectedDays, setSelectedDays] = useState(30)
-  const [weekly, setWeekly] = useState(false)
+  const [selection, setSelection] = useState<{ start: Date; end: Date }>()
+  const [weekly, setWeekly] = useState(true)
   const { status, loading: statusLoading } = useStatus()
   const userId = useAuthStore((s) => s.auth.user?.id)
-  const maxDays = Math.max(1, status?.log_max_range_days ?? 90)
-  const days = Math.min(selectedDays, maxDays)
-  const options = [
-    ...new Set(PRESETS.map((preset) => Math.min(preset, maxDays))),
-  ].map((value) => ({
-    value,
-    label:
-      value === 1
-        ? t('Today')
-        : t('Last {{days}} days', { days: formatNumber(value, locale) }),
-  }))
+  const maxDays = Math.max(1, status?.log_max_range_days ?? 365)
+  const today = dayjs()
+  const start =
+    selection?.start ??
+    today.subtract(Math.min(30, maxDays) - 1, 'day').toDate()
+  const end = selection?.end ?? today.toDate()
+  const startDate = formatDateStr(start)
+  const endDate = formatDateStr(end)
   const usage = useQuery({
-    queryKey: ['token-usage', userId, days, timezone],
+    queryKey: ['token-usage', userId, startDate, endDate, timezone],
     enabled: !!userId && !statusLoading,
     queryFn: async ({ signal }) => {
       const { data } = await api.get('/api/log/self/token-usage', {
-        params: { days, timezone },
+        params: { start_date: startDate, end_date: endDate, timezone },
         signal,
       })
       return dailyUsageSchema.parse(requireServerSuccess(data).data)
@@ -134,35 +128,41 @@ export function TokenUsage() {
     <SectionPageLayout stackActionsOnMobile>
       <SectionPageLayout.Title>{t('Token Usage')}</SectionPageLayout.Title>
       <SectionPageLayout.Actions>
-        <Select
-          items={options}
-          value={days}
-          onValueChange={(value) => {
-            if (value !== null) setSelectedDays(value)
+        <CompactDateTimeRangePicker
+          dateOnly
+          start={start}
+          end={end}
+          validateRange={(range) => {
+            if (!range.start || !range.end) return t('Invalid time range')
+            const from = formatDateStr(range.start)
+            const to = formatDateStr(range.end)
+            if (from > to || to > today.format('YYYY-MM-DD')) {
+              return t('Invalid time range')
+            }
+            const days = (Date.parse(to) - Date.parse(from)) / 86_400_000
+            if (days > maxDays) {
+              return t('The time range cannot exceed {{days}} days', {
+                days: formatNumber(maxDays, locale),
+              })
+            }
           }}
-        >
-          <SelectTrigger aria-label={t('Date Range')}>
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent align='end'>
-            {options.map((option) => (
-              <SelectItem key={option.value} value={option.value}>
-                {option.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+          onChange={(range) => {
+            if (range.start && range.end) {
+              setSelection({ start: range.start, end: range.end })
+            }
+          }}
+        />
         <ToggleGroup
           aria-label={t('Period')}
           size='sm'
           variant='outline'
-          value={[weekly ? 'weekly' : 'daily']}
+          value={[weekly ? 'weekly' : 'monthly']}
           onValueChange={([value]) => {
             if (value) setWeekly(value === 'weekly')
           }}
         >
-          <ToggleGroupItem value='daily'>{t('Daily')}</ToggleGroupItem>
           <ToggleGroupItem value='weekly'>{t('Weekly')}</ToggleGroupItem>
+          <ToggleGroupItem value='monthly'>{t('Monthly')}</ToggleGroupItem>
         </ToggleGroup>
       </SectionPageLayout.Actions>
       <SectionPageLayout.Content>
@@ -207,7 +207,7 @@ export function TokenUsage() {
                   <Suspense
                     fallback={<LoadingState className='h-64 sm:h-80' />}
                   >
-                    <TrendChart periods={periods} />
+                    <TrendChart periods={periods} weekly={weekly} />
                   </Suspense>
                 </PanelWrapper>
                 <StaticDataTable

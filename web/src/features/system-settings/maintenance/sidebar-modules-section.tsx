@@ -108,7 +108,7 @@ export function SidebarModulesSection({
       },
       token_usage: {
         title: t('Token Usage'),
-        description: t('Daily and weekly input and output token usage.'),
+        description: t('Weekly and monthly input and output token usage.'),
       },
       log: {
         title: t('Usage logs'),

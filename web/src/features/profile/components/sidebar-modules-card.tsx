@@ -95,7 +95,7 @@ export function SidebarModulesCard() {
         {
           key: 'token_usage',
           title: t('Token Usage'),
-          description: t('Daily and weekly input and output token usage.'),
+          description: t('Weekly and monthly input and output token usage.'),
         },
         {
           key: 'log',
