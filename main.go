@@ -32,6 +32,7 @@ import (
 	"github.com/QuantumNous/new-api/router"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/service/payload_archive"
 	_ "github.com/QuantumNous/new-api/setting/performance_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
@@ -242,6 +243,10 @@ func main() {
 		Handler: server,
 	}
 
+	if err := payload_archive.Start(); err != nil {
+		common.SysError(common.LogText("Payload archive initialization failed: %s", err.Error()))
+	}
+
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			common.FatalLog(common.LogText("failed to start HTTP server: %s", err.Error()))
@@ -261,9 +266,15 @@ func main() {
 	shutdownTimeout := time.Duration(common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)) * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
+	payload_archive.CloseSockets()
 	if err := srv.Shutdown(ctx); err != nil {
 		common.SysError(common.LogText("server forced to shutdown: %v", err))
 	}
+	flushCtx, cancelFlush := context.WithTimeout(context.Background(), 15*time.Second)
+	if err := payload_archive.Shutdown(flushCtx); err != nil {
+		common.SysError(common.LogText("Payload archive shutdown failed: %v", err))
+	}
+	cancelFlush()
 	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
 	if common.DataExportEnabled {
 		model.SaveQuotaDataCache()

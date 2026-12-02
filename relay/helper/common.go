@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service/payload_archive"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -327,7 +328,10 @@ func WssError(c *gin.Context, ws *websocket.Conn, openaiError types.OpenAIError)
 		EventId: GetLocalRealtimeID(c),
 		Error:   &openaiError,
 	}
-	_ = WssObject(c, ws, errorObj)
+	data, err := common.Marshal(errorObj)
+	if err == nil && ws.WriteMessage(websocket.TextMessage, data) == nil {
+		payload_archive.FromSocket(c.Request.Context()).Frame("response", websocket.TextMessage, data)
+	}
 }
 
 func GetResponseID(c *gin.Context) string {

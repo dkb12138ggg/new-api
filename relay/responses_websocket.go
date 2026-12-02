@@ -30,6 +30,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/payload_archive"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
@@ -147,10 +148,11 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner Res
 	}()
 
 	for {
-		_, message, err := client.ReadMessage()
+		kind, message, err := client.ReadMessage()
 		if err != nil {
 			return nil
 		}
+		payload_archive.FromSocket(ctx).Frame("request", kind, message)
 		envelope, streamID, err := parseResponsesWSEnvelope(message)
 		eventType := envelope.Type
 		if err != nil {
@@ -202,6 +204,7 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 		// as a normal closure; shutdown itself takes neither lock.
 		outgoing := state.terminal
 		if apiErr != nil {
+			payload_archive.FromSocket(s.ctx).MarkSocketError(apiErr.StatusCode, string(apiErr.GetErrorCode()))
 			if body, err := buildResponsesWSErrorPayload(envelope.EventID, streamID, apiErr, upstreamURLs...); err == nil {
 				outgoing = &responsesWSMessage{kind: websocket.TextMessage, body: body}
 			}
@@ -213,6 +216,8 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 				state.closeCode = websocket.CloseInternalServerErr
 			} else if err := s.client.WriteMessage(outgoing.kind, outgoing.body); err != nil {
 				state.closeCode = websocket.CloseInternalServerErr
+			} else {
+				payload_archive.FromSocket(s.ctx).Frame("response", outgoing.kind, outgoing.body)
 			}
 		}
 		if state.closeCode != 0 {
@@ -874,13 +879,18 @@ func (s *responsesWSSession) writeClient(kind int, message []byte) error {
 	if err := s.client.SetWriteDeadline(s.clientWriteBudget.Deadline(time.Now(), len(message))); err != nil {
 		return err
 	}
-	return s.client.WriteMessage(kind, message)
+	err := s.client.WriteMessage(kind, message)
+	if err == nil {
+		payload_archive.FromSocket(s.ctx).Frame("response", kind, message)
+	}
+	return err
 }
 
 func (s *responsesWSSession) sendError(eventID, streamID string, apiErr *types.NewAPIError) {
 	if apiErr == nil {
 		return
 	}
+	payload_archive.FromSocket(s.ctx).MarkSocketError(apiErr.StatusCode, string(apiErr.GetErrorCode()))
 	payload, err := buildResponsesWSErrorPayload(eventID, streamID, apiErr)
 	if err == nil {
 		_ = s.writeClient(websocket.TextMessage, payload)

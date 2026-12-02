@@ -7,6 +7,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -56,12 +57,15 @@ func TestReplayableBodiesOverOneStorageKeepOwnCursors(t *testing.T) {
 			assert.ErrorIs(t, err, http.ErrBodyReadAfterClose)
 			replay, err := secondBody.NewReader()
 			require.NoError(t, err)
+			require.NoError(t, storage.Close())
 			replayed, err := io.ReadAll(replay)
 			require.NoError(t, err)
 			require.NoError(t, replay.Close())
 			assert.Equal(t, payload, replayed)
-
-			require.NoError(t, storage.Close())
+			if stored, ok := storage.(*diskStorage); ok {
+				_, err := os.Stat(stored.filePath)
+				assert.ErrorIs(t, err, os.ErrNotExist)
+			}
 			_, err = io.ReadAll(NewReplayableBodyReader(storage))
 			assert.ErrorIs(t, err, ErrStorageClosed)
 		})

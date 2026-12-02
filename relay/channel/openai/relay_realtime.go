@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/payload_archive"
 
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
@@ -40,10 +41,16 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	// The request plugins answer the client and cancel upstream responses
 	// from either reader, so each socket takes one writer at a time.
 	var clientWriteMu, targetWriteMu sync.Mutex
+	ctx := c.Request.Context()
+	capture := payload_archive.FromSocket(ctx)
 	writeClient := func(message []byte) error {
 		clientWriteMu.Lock()
 		defer clientWriteMu.Unlock()
-		return helper.WssString(c, clientConn, string(message))
+		err := helper.WssString(c, clientConn, string(message))
+		if err == nil {
+			capture.Frame("response", websocket.TextMessage, message)
+		}
+		return err
 	}
 	writeTarget := func(message []byte) error {
 		targetWriteMu.Lock()
@@ -78,18 +85,19 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 		}()
 		for {
 			select {
-			case <-c.Done():
+			case <-ctx.Done():
 				return
 			default:
-				_, message, err := clientConn.ReadMessage()
+				kind, message, err := clientConn.ReadMessage()
 				if err != nil {
-					if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+					if ctx.Err() == nil && !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
 						errChan <- fmt.Errorf("error reading from client: %v", err)
 					}
 					close(clientClosed)
 					return
 				}
 
+				capture.Frame("request", kind, message)
 				realtimeEvent := &dto.RealtimeEvent{}
 				err = common.Unmarshal(message, realtimeEvent)
 				if err != nil {
@@ -151,12 +159,12 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 		}()
 		for {
 			select {
-			case <-c.Done():
+			case <-ctx.Done():
 				return
 			default:
 				_, message, err := targetConn.ReadMessage()
 				if err != nil {
-					if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+					if ctx.Err() == nil && !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
 						errChan <- fmt.Errorf("error reading from target: %v", err)
 					}
 					close(targetClosed)
@@ -262,7 +270,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	case err := <-errChan:
 		//return service.OpenAIErrorWrapper(err, "realtime_error", http.StatusInternalServerError), nil
 		logger.LogError(c, common.LogText("realtime error: %s", err.Error()))
-	case <-c.Done():
+	case <-ctx.Done():
 	}
 
 	if usage.TotalTokens != 0 {

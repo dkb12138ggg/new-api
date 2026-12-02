@@ -104,6 +104,7 @@ import {
   RequestPluginRecord,
 } from '../request-plugin-record'
 import { DetailRow, DetailSection } from './log-detail-layout'
+import { PayloadSheet } from './payload-sheet'
 
 // Maps a channel-update changed-field token (as recorded by the backend audit)
 // to its i18n label key for display in the audit details.
@@ -720,6 +721,14 @@ export function DetailsDialog(props: DetailsDialogProps) {
               mono
             />
           )}
+          {props.isAdmin &&
+            props.log.request_id &&
+            (isConsume || props.log.type === 5) && (
+              <PayloadSheet
+                requestId={props.log.request_id}
+                userId={props.log.user_id}
+              />
+            )}
           {props.log.upstream_request_id && (
             <DetailRow
               label={t('Upstream Request ID')}

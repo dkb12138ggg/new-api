@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -267,4 +268,26 @@ func SearchRateLimit() func(c *gin.Context) {
 		return defNext
 	}
 	return userRateLimitFactory(common.SearchRateLimitNum, common.SearchRateLimitDuration, "SR")
+}
+
+// PayloadArchiveRateLimit gives previews and downloads a shared per-admin budget.
+func PayloadArchiveRateLimit() gin.HandlerFunc {
+	const (
+		limitEnv        = "PAYLOAD_ARCHIVE_RATE_LIMIT"
+		durationEnv     = "PAYLOAD_ARCHIVE_RATE_LIMIT_DURATION"
+		defaultLimit    = 60
+		defaultDuration = 60
+	)
+	limit := common.GetEnvOrDefault(limitEnv, defaultLimit)
+	if limit <= 0 {
+		common.SysError(common.LogText("%s must be positive, using default value: %d", limitEnv, defaultLimit))
+		limit = defaultLimit
+	}
+	duration := int64(common.GetEnvOrDefault(durationEnv, defaultDuration))
+	maxDuration := int64(common.RateLimitKeyExpirationDuration / time.Second)
+	if duration <= 0 || duration > maxDuration {
+		common.SysError(common.LogText("%s must be between 1 and %d seconds, using default value: %d", durationEnv, maxDuration, defaultDuration))
+		duration = defaultDuration
+	}
+	return userRateLimitFactory(limit, duration, "PA")
 }

@@ -74,3 +74,25 @@ func TestLoadTaskArtifactStoreConfigFallsBackToUpstream(t *testing.T) {
 	assert.Equal(t, "https://objects.example.com", config.S3Endpoint)
 	assert.Equal(t, 600, config.S3PresignTTLSeconds)
 }
+
+func TestPayloadArchivePolicyEnvironmentAndScopeOverride(t *testing.T) {
+	t.Setenv("PAYLOAD_ARCHIVE_ENABLED", "true")
+	t.Setenv("PAYLOAD_ARCHIVE_SCOPE", `{"model":["model-a"]}`)
+	t.Setenv("PAYLOAD_ARCHIVE_SAMPLE_PERCENT", "100")
+	assert.False(t, loadDefaultPayloadArchivePolicy().Enabled)
+	t.Setenv("PAYLOAD_ARCHIVE_SCOPE", `{"models":["model-a"],"user_ids":[5]}`)
+	t.Setenv("PAYLOAD_ARCHIVE_SAMPLE_PERCENT", "101")
+	previous := defaultPayloadArchivePolicy
+	t.Cleanup(func() { defaultPayloadArchivePolicy = previous })
+	baseline := loadDefaultPayloadArchivePolicy()
+	defaultPayloadArchivePolicy = func() PayloadArchivePolicy { return baseline }
+	assert.False(t, baseline.Enabled)
+	assert.Equal(t, []string{"model-a"}, baseline.Scope.Models)
+	policy, err := ParsePayloadArchivePolicy(`{"enabled":true,"scope":{}}`)
+	require.NoError(t, err)
+	assert.True(t, policy.Enabled)
+	assert.Equal(t, 100, policy.SamplePercent)
+	assert.Empty(t, policy.Scope)
+	_, err = ParsePayloadArchivePolicy(`{"scope":{"model":["model-a"]}}`)
+	assert.Error(t, err)
+}

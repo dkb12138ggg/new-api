@@ -148,6 +148,7 @@ type diskStorage struct {
 	size     int64
 	closed   int32
 	mu       sync.Mutex
+	readers  int
 }
 
 func newDiskStorage(data []byte, cachePath string) (*diskStorage, error) {
@@ -240,12 +241,16 @@ func (d *diskStorage) Seek(offset int64, whence int) (int64, error) {
 func (d *diskStorage) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if atomic.CompareAndSwapInt32(&d.closed, 0, 1) {
-		d.file.Close()
-		os.Remove(d.filePath)
-		DecrementDiskFiles(d.size)
+	if atomic.CompareAndSwapInt32(&d.closed, 0, 1) && d.readers == 0 {
+		d.removeFile()
 	}
 	return nil
+}
+
+func (d *diskStorage) removeFile() {
+	_ = d.file.Close()
+	_ = os.Remove(d.filePath)
+	DecrementDiskFiles(d.size)
 }
 
 func (d *diskStorage) Bytes() ([]byte, error) {
@@ -288,16 +293,33 @@ func (d *diskStorage) NewReader() (io.ReadCloser, error) {
 	if atomic.LoadInt32(&d.closed) == 1 {
 		return nil, ErrStorageClosed
 	}
-	// A separate file descriptor over the same cache file: an independent
-	// cursor at zero copy cost. Closing the returned reader closes only that
-	// descriptor; the storage keeps owning the primary descriptor and the
-	// file's lifetime. Readers opened before Close stay usable even after the
-	// file is unlinked, as the descriptor keeps the inode alive.
 	file, err := os.Open(d.filePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open body cache file for replay: %w", err)
 	}
-	return file, nil
+	// Windows requires every replay descriptor to be closed before removal.
+	d.readers++
+	return &diskBodyReader{File: file, storage: d}, nil
+}
+
+type diskBodyReader struct {
+	*os.File
+	storage *diskStorage
+	once    sync.Once
+}
+
+func (r *diskBodyReader) Close() error {
+	err := r.File.Close()
+	r.once.Do(func() {
+		d := r.storage
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.readers--
+		if d.readers == 0 && atomic.LoadInt32(&d.closed) == 1 {
+			d.removeFile()
+		}
+	})
+	return err
 }
 
 func (d *diskStorage) Size() int64 {

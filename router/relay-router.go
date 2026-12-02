@@ -136,14 +136,15 @@ func SetRelayRouter(router *gin.Engine) {
 			controller.Relay(c, types.RelayFormatEmbedding)
 		})
 
-		// audio related routes
-		httpRouter.POST("/audio/transcriptions", func(c *gin.Context) {
+		// Audio validation can reject an upload before it reaches Relay.
+		audioRouter := relayV1Router.Group("/audio", middleware.ArchiveMultipartErrors(types.RelayFormatOpenAIAudio), middleware.Distribute())
+		audioRouter.POST("/transcriptions", func(c *gin.Context) {
 			controller.Relay(c, types.RelayFormatOpenAIAudio)
 		})
-		httpRouter.POST("/audio/translations", func(c *gin.Context) {
+		audioRouter.POST("/translations", func(c *gin.Context) {
 			controller.Relay(c, types.RelayFormatOpenAIAudio)
 		})
-		httpRouter.POST("/audio/speech", func(c *gin.Context) {
+		audioRouter.POST("/speech", func(c *gin.Context) {
 			controller.Relay(c, types.RelayFormatOpenAIAudio)
 		})
 

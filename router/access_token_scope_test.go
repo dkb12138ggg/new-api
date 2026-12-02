@@ -10,13 +10,16 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -148,7 +151,7 @@ func TestAccessTokenRouteRulesCoverEveryDashboardRoute(t *testing.T) {
 
 func TestDashboardLogStatisticsRequireAdminReadAccess(t *testing.T) {
 	setupRelayRouterTestDB(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.PerfMetric{}, &model.Log{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.UserSession{}, &model.AuditLog{}, &model.PerfMetric{}, &model.Log{}, &model.Option{}))
 	engine := gin.New()
 	SetApiRouter(engine)
 	for _, tc := range []struct {
@@ -163,7 +166,7 @@ func TestDashboardLogStatisticsRequireAdminReadAccess(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var authorization string
 			if tc.role != 0 {
-				user := model.User{Username: tc.name, AffCode: tc.name, Role: tc.role, Group: "default", Status: common.UserStatusEnabled}
+				user := model.User{Username: tc.name, AffCode: tc.name, Role: tc.role, Group: "default", Status: common.UserStatusEnabled, AuthVersion: 1}
 				require.NoError(t, model.DB.Create(&user).Error)
 				suffix, err := common.GenerateRandomCharsKey(43)
 				require.NoError(t, err)
@@ -172,7 +175,38 @@ func TestDashboardLogStatisticsRequireAdminReadAccess(t *testing.T) {
 				require.NoError(t, token.SetScopes([]string{tc.scope}))
 				require.NoError(t, model.CreateUserAccessToken(user.Id, &token, service.AccessTokenMaxPerUser))
 				authorization = "Bearer " + raw
+				if tc.scope == "log:read" {
+					now := time.Now()
+					session := model.UserSession{SID: tc.name + "-session", UserID: user.Id, UserAuthVersion: 1,
+						Version: 1, Status: model.UserSessionStatusActive, ExpiresAt: now.Add(time.Hour).Unix()}
+					require.NoError(t, model.DB.Create(&session).Error)
+					token, _, err := service.IssueAccessToken(service.AuthIdentity{UserID: user.Id, SessionID: session.SID, UserAuthVersion: 1, SessionVersion: 1})
+					require.NoError(t, err)
+					request := httptest.NewRequest(http.MethodGet, "/api/log/20261202000000example/payload", nil)
+					request.Header.Set("Authorization", "Bearer "+token)
+					response := httptest.NewRecorder()
+					engine.ServeHTTP(response, request)
+					if tc.role == common.RoleAdminUser {
+						// The handler validates the required user_id after authorization.
+						assert.Equal(t, http.StatusBadRequest, response.Code)
+					} else {
+						assert.Equal(t, http.StatusForbidden, response.Code)
+					}
+				}
 			}
+			payloadRequest := httptest.NewRequest(http.MethodGet, "/api/log/20261202000000example/payload?user_id=42", nil)
+			if authorization != "" {
+				payloadRequest.Header.Set("Authorization", authorization)
+			}
+			payloadResponse := httptest.NewRecorder()
+			engine.ServeHTTP(payloadResponse, payloadRequest)
+			if authorization == "" {
+				assert.Equal(t, http.StatusUnauthorized, payloadResponse.Code)
+			} else {
+				assert.Equal(t, http.StatusForbidden, payloadResponse.Code)
+			}
+			assert.Contains(t, payloadResponse.Header().Get("Cache-Control"), "no-store")
+
 			for _, path := range []string{"/api/data/perf-metrics/summary", "/api/log/token-usage?days=1"} {
 				req := httptest.NewRequest(http.MethodGet, path, nil)
 				if authorization != "" {
@@ -188,6 +222,56 @@ func TestDashboardLogStatisticsRequireAdminReadAccess(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPayloadArchiveHasAnIndependentRateLimit(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.UserSession{}, &model.Log{}, &model.Option{}))
+	t.Setenv("PAYLOAD_ARCHIVE_RATE_LIMIT", "4")
+	t.Setenv("PAYLOAD_ARCHIVE_RATE_LIMIT_DURATION", "37")
+	previousEnabled, previousLimit, previousDuration := common.SearchRateLimitEnable, common.SearchRateLimitNum, common.SearchRateLimitDuration
+	common.SearchRateLimitEnable, common.SearchRateLimitNum, common.SearchRateLimitDuration = true, 1, 60
+	t.Cleanup(func() {
+		common.SearchRateLimitEnable, common.SearchRateLimitNum, common.SearchRateLimitDuration = previousEnabled, previousLimit, previousDuration
+	})
+
+	redisServer := miniredis.RunT(t)
+	redisClient := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
+	previousRedisClient := common.RDB
+	common.RedisEnabled, common.RDB = true, redisClient
+	t.Cleanup(func() {
+		common.RedisEnabled, common.RDB = false, previousRedisClient
+		_ = redisClient.Close()
+	})
+
+	user := model.User{Username: "archive-admin", AffCode: "archive-admin", Role: common.RoleAdminUser, Group: "default", Status: common.UserStatusEnabled, AuthVersion: 1}
+	require.NoError(t, model.DB.Create(&user).Error)
+	session := model.UserSession{SID: "archive-admin-session", UserID: user.Id, UserAuthVersion: 1,
+		Version: 1, Status: model.UserSessionStatusActive, ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	require.NoError(t, model.DB.Create(&session).Error)
+	token, _, err := service.IssueAccessToken(service.AuthIdentity{UserID: user.Id, SessionID: session.SID, UserAuthVersion: 1, SessionVersion: 1})
+	require.NoError(t, err)
+
+	engine := gin.New()
+	SetApiRouter(engine)
+	get := func(path string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodGet, path, nil)
+		request.Header.Set("Authorization", "Bearer "+token)
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, request)
+		return response
+	}
+	const search = "/api/log/token-usage?days=1"
+	const payload = "/api/log/20261202000000example/payload"
+	require.Equal(t, http.StatusOK, get(search).Code)
+	require.Equal(t, http.StatusTooManyRequests, get(search).Code)
+	for range 4 {
+		// Missing user_id reaches the handler without requiring an S3 bucket.
+		require.Equal(t, http.StatusBadRequest, get(payload).Code)
+	}
+	limited := get(payload)
+	assert.Equal(t, http.StatusTooManyRequests, limited.Code)
+	assert.Equal(t, "37", limited.Header().Get("Retry-After"))
 }
 
 func TestAccessTokenCatalogCoversEveryPermission(t *testing.T) {

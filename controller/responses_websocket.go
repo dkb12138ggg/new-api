@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service/payload_archive"
 	"github.com/gin-gonic/gin"
 )
 
@@ -41,6 +42,7 @@ var responsesWSRequestEngine = sync.OnceValue(func() *gin.Engine {
 	}, middleware.BodyStorageCleanup(), middleware.TokenAuth(), middleware.ModelRequestRateLimit(), func(c *gin.Context) {
 		state := c.Request.Context().Value(responsesWSRequestContextKey{}).(*responsesWSRequestState)
 		state.apiError = state.handle(c)
+		payload_archive.FromSocket(c.Request.Context()).Observe(c, true)
 		if state.apiError != nil {
 			status := state.apiError.StatusCode
 			if status < http.StatusBadRequest {
@@ -113,14 +115,23 @@ func newResponsesWSRequestRunner(c *gin.Context) relay.ResponsesWSRequestRunner 
 
 func ResponsesWebSocket(c *gin.Context) {
 	requestID := c.GetString(common.RequestIdKey)
+
+	capture := payload_archive.Begin(c, string(types.RelayFormatOpenAIResponses), true)
+	capture.Observe(c, true)
+	var status int
+	var code string
+	defer func() { capture.Finish(c, status, code) }()
 	runner := newResponsesWSRequestRunner(c)
 	ws, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
+		status = c.Writer.Status()
 		return
 	}
 	defer ws.Close()
+	defer capture.AttachSocket(c.Request.Context(), ws)()
 
 	if apiError := relay.ResponsesWebSocketHelper(c, ws, runner); apiError != nil {
+		status, code = apiError.StatusCode, string(apiError.GetErrorCode())
 		logger.LogError(c, common.LogText("responses websocket relay error: %s", common.LocalLogPreview(apiError.Error())))
 		apiError.SetMessage(common.MessageWithRequestId(apiError.Error(), requestID))
 		helper.WssError(c, ws, apiError.ToOpenAIError(common.UpstreamAddresses(c)...))
