@@ -697,9 +697,8 @@ type TokenUsageBucket struct {
 	OutputTokens int64
 }
 
-// GetUserTokenUsage aggregates consumption logs by ascending local day starts.
-// Passing Unix boundaries keeps the calculation independent of database time zones.
-func GetUserTokenUsage(ctx context.Context, userID int, dayStarts []int64, end int64) ([]TokenUsageBucket, error) {
+// GetTokenUsageByDay aggregates consumption logs by local day using Unix boundaries.
+func GetTokenUsageByDay(ctx context.Context, dayStarts []int64, end int64) ([]TokenUsageBucket, error) {
 	var bucket strings.Builder
 	if len(dayStarts) == 1 {
 		bucket.WriteString("0")
@@ -719,7 +718,7 @@ func GetUserTokenUsage(ctx context.Context, userID int, dayStarts []int64, end i
 	}
 	var rows []TokenUsageBucket
 	err := LOG_DB.WithContext(ctx).Model(&Log{}).
-		Where("user_id = ? AND type = ? AND created_at >= ? AND created_at <= ?", userID, LogTypeConsume, dayStarts[0], end).
+		Where("type = ? AND created_at >= ? AND created_at <= ?", LogTypeConsume, dayStarts[0], end).
 		Select(bucket.String()+" AS day_index, COALESCE(SUM(prompt_tokens), 0) AS input_tokens, COALESCE(SUM(completion_tokens), 0) AS output_tokens", args...).
 		Group("day_index").Scan(&rows).Error
 	if err != nil {

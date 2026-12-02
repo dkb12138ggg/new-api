@@ -203,6 +203,40 @@ describe('audit log sidebar entry', () => {
 })
 
 describe('token usage navigation', () => {
+  it.each([
+    [ROLE.USER, false],
+    [ROLE.ADMIN, true],
+    [ROLE.SUPER_ADMIN, true],
+  ])('controls sidebar visibility for role %i', async (role, visible) => {
+    const client = new QueryClient()
+    client.setQueryData(['status'], {})
+    useAuthStore.getState().auth.setUser({ id: 1, username: 'alice', role })
+    const router = createRouter({
+      routeTree: createRootRoute({
+        component: function SidebarEntries() {
+          const { navGroups } = useSidebarView()
+          const items = navGroups.flatMap((group) => group.items)
+          return (
+            <ul>
+              {items.map((item) => (
+                <li key={item.title}>{item.title}</li>
+              ))}
+            </ul>
+          )
+        },
+      }),
+      history: createMemoryHistory({ initialEntries: ['/dashboard/overview'] }),
+    })
+    await router.load()
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    )
+    await screen.findByText('Usage Logs')
+    expect(screen.queryByText('Token Usage') !== null).toBe(visible)
+  })
+
   it('shows the standalone Token Usage entry for existing sidebar configurations', () => {
     const { result } = sidebarFor({ console: { enabled: true, log: false } })
     const items = result.current.flatMap((group) => group.items)

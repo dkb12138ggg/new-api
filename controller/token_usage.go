@@ -12,7 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func GetUserTokenUsage(c *gin.Context) {
+func GetAllTokenUsage(c *gin.Context) {
 	const secondsPerDay = 24 * 60 * 60
 	const queryBatchDays = 366
 
@@ -78,7 +78,7 @@ func GetUserTokenUsage(c *gin.Context) {
 		if next < days {
 			batchEnd = min(batchEnd, starts[next]-1)
 		}
-		rows, err := model.GetUserTokenUsage(c.Request.Context(), c.GetInt("id"), starts[offset:next], batchEnd)
+		rows, err := model.GetTokenUsageByDay(c.Request.Context(), starts[offset:next], batchEnd)
 		if err != nil {
 			common.ApiError(c, err)
 			return

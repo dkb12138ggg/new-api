@@ -36,6 +36,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import { api } from '@/lib/api'
 import dayjs from '@/lib/dayjs'
 import { formatDateStr, formatNumber } from '@/lib/format'
+import { ROLE } from '@/lib/roles'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -84,7 +85,10 @@ export function TokenUsage() {
   const [selection, setSelection] = useState<{ start: Date; end: Date }>()
   const [weekly, setWeekly] = useState(true)
   const { status, loading: statusLoading } = useStatus()
-  const userId = useAuthStore((s) => s.auth.user?.id)
+  const adminId = useAuthStore((s) => {
+    const user = s.auth.user
+    return user && user.role >= ROLE.ADMIN ? user.id : undefined
+  })
   const maxDays = Math.max(1, status?.log_max_range_days ?? 365)
   const today = dayjs()
   const start =
@@ -94,10 +98,10 @@ export function TokenUsage() {
   const startDate = formatDateStr(start)
   const endDate = formatDateStr(end)
   const usage = useQuery({
-    queryKey: ['token-usage', userId, startDate, endDate, timezone],
-    enabled: !!userId && !statusLoading,
+    queryKey: ['token-usage', adminId, startDate, endDate, timezone],
+    enabled: adminId !== undefined && !statusLoading,
     queryFn: async ({ signal }) => {
-      const { data } = await api.get('/api/log/self/token-usage', {
+      const { data } = await api.get('/api/log/token-usage', {
         params: { start_date: startDate, end_date: endDate, timezone },
         signal,
       })

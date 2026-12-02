@@ -94,6 +94,7 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('Token Usage'),
             url: '/token-usage',
             icon: BarChart3,
+            requiredRole: ROLE.ADMIN,
           },
           {
             title: t('Usage Logs'),

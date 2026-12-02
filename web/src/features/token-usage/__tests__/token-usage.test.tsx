@@ -30,6 +30,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { TokenUsage } from '..'
@@ -44,7 +45,9 @@ function renderTokenUsage() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
-  useAuthStore.getState().auth.setUser({ id: 123, username: 'alice', role: 1 })
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 123, username: 'alice', role: ROLE.ADMIN })
   render(
     <QueryClientProvider client={client}>
       <TooltipProvider>
@@ -57,6 +60,7 @@ function renderTokenUsage() {
 
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
   vi.useRealTimers()
   useAuthStore.getState().auth.reset()
   localStorage.clear()
@@ -103,7 +107,7 @@ it('switches from Monday-based weeks to calendar months using the keyboard', asy
         .map((cell) => cell.textContent)
     ).toEqual(['30', '10', '40'])
     expect(
-      request.mock.calls.filter(([url]) => url === '/api/log/self/token-usage')
+      request.mock.calls.filter(([url]) => url === '/api/log/token-usage')
     ).toHaveLength(1)
   } finally {
     client.clear()
@@ -135,14 +139,14 @@ it('keeps the date picker open for an invalid range and queries the exact dates 
     )
     expect(start.getAttribute('aria-invalid')).toBe('true')
     expect(
-      request.mock.calls.filter(([url]) => url === '/api/log/self/token-usage')
+      request.mock.calls.filter(([url]) => url === '/api/log/token-usage')
     ).toHaveLength(1)
 
     fireEvent.change(start, { target: { value: '2024-02-23' } })
     await user.click(screen.getByRole('button', { name: 'Confirm' }))
     await screen.findByText('No token usage recorded')
     expect(request).toHaveBeenLastCalledWith(
-      '/api/log/self/token-usage',
+      '/api/log/token-usage',
       expect.objectContaining({
         params: expect.objectContaining({
           start_date: '2024-02-23',
@@ -180,7 +184,7 @@ it.each([{ log_max_range_days: 365 }, {}])(
       })
       await user.click(screen.getByRole('button', { name: 'Confirm' }))
       expect(request).toHaveBeenLastCalledWith(
-        '/api/log/self/token-usage',
+        '/api/log/token-usage',
         expect.objectContaining({
           params: expect.objectContaining({
             start_date: '2024-01-01',
@@ -212,7 +216,7 @@ it('applies the current-month preset through today', async () => {
     await userEvent.click(screen.getByRole('button', { name: 'Current month' }))
     await waitFor(() => {
       expect(request).toHaveBeenLastCalledWith(
-        '/api/log/self/token-usage',
+        '/api/log/token-usage',
         expect.objectContaining({
           params: expect.objectContaining({
             start_date: '2026-12-01',

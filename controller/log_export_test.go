@@ -146,12 +146,12 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, "primary", all[2]["channel_name"])
 			assert.Contains(t, all[2]["other"], "admin_info")
 			assert.Equal(t, true, all[3]["success"])
-			t.Run("token_usage", verifyUserTokenUsage)
+			t.Run("token_usage", verifyAllTokenUsage)
 		})
 	}
 }
 
-func verifyUserTokenUsage(t *testing.T) {
+func verifyAllTokenUsage(t *testing.T) {
 	setting := operation_setting.GetLogSetting()
 	previousRange := setting.MaxRangeDays
 	setting.MaxRangeDays = 365
@@ -166,7 +166,7 @@ func verifyUserTokenUsage(t *testing.T) {
 		{UserId: 10, Type: model.LogTypeConsume, CreatedAt: today.Unix(), PromptTokens: 1_600_000_000, CompletionTokens: 5},
 		{UserId: 10, Type: model.LogTypeConsume, CreatedAt: today.Unix(), PromptTokens: 1_600_000_000, CompletionTokens: 7},
 		{UserId: 10, Type: model.LogTypeError, CreatedAt: today.Unix(), PromptTokens: 800},
-		{UserId: 11, Type: model.LogTypeConsume, CreatedAt: today.Unix(), PromptTokens: 900},
+		{UserId: 11, Type: model.LogTypeConsume, CreatedAt: today.Unix(), PromptTokens: 900, CompletionTokens: 9},
 		{UserId: 10, Type: model.LogTypeConsume, CreatedAt: today.AddDate(0, 0, 1).Unix(), PromptTokens: 600},
 		{UserId: 10, Type: model.LogTypeConsume, CreatedAt: today.AddDate(0, 0, -3).Add(-time.Second).Unix(), PromptTokens: 500},
 		{UserId: 10, Type: model.LogTypeConsume, CreatedAt: today.AddDate(0, 0, -365).Unix(), PromptTokens: 53, CompletionTokens: 17},
@@ -176,11 +176,11 @@ func verifyUserTokenUsage(t *testing.T) {
 		require.NoError(t, model.LOG_DB.Create(&log).Error)
 	}
 	for _, days := range []int{1, 4, 365} {
-		response := callLogHandler(t, GetUserTokenUsage, 10, common.RoleAdminUser, fmt.Sprintf("days=%d&timezone=Asia%%2FKolkata", days))[0]
+		response := callLogHandler(t, GetAllTokenUsage, 10, common.RoleAdminUser, fmt.Sprintf("days=%d&timezone=Asia%%2FKolkata", days))[0]
 		require.Equal(t, true, response["success"], response)
 		rows := response["data"].([]any)
 		require.Len(t, rows, days)
-		assert.Equal(t, map[string]any{"date": today.Format(time.DateOnly), "input_tokens": float64(3_200_000_000), "output_tokens": float64(12)}, rows[days-1])
+		assert.Equal(t, map[string]any{"date": today.Format(time.DateOnly), "input_tokens": float64(3_200_000_900), "output_tokens": float64(21)}, rows[days-1])
 		if days == 4 {
 			assert.Equal(t, map[string]any{"date": today.AddDate(0, 0, -1).Format(time.DateOnly), "input_tokens": float64(11), "output_tokens": float64(3)}, rows[2])
 			assert.Equal(t, map[string]any{"date": today.AddDate(0, 0, -3).Format(time.DateOnly), "input_tokens": float64(0), "output_tokens": float64(0)}, rows[0])
@@ -190,7 +190,7 @@ func verifyUserTokenUsage(t *testing.T) {
 	startDate := today.AddDate(0, 0, -2).Format(time.DateOnly)
 	endDate := today.AddDate(0, 0, -1).Format(time.DateOnly)
 	query := fmt.Sprintf("start_date=%s&end_date=%s&timezone=Asia%%2FKolkata", startDate, endDate)
-	response := callLogHandler(t, GetUserTokenUsage, 10, common.RoleCommonUser, query)[0]
+	response := callLogHandler(t, GetAllTokenUsage, 10, common.RoleAdminUser, query)[0]
 	require.Equal(t, true, response["success"], response)
 	assert.Equal(t, []any{
 		map[string]any{"date": startDate, "input_tokens": float64(0), "output_tokens": float64(0)},
@@ -207,7 +207,7 @@ func verifyUserTokenUsage(t *testing.T) {
 		startDate := today.AddDate(0, 0, -tc.startDaysAgo).Format(time.DateOnly)
 		endDate := today.Format(time.DateOnly)
 		query := fmt.Sprintf("start_date=%s&end_date=%s&timezone=Asia%%2FKolkata", startDate, endDate)
-		response := callLogHandler(t, GetUserTokenUsage, 10, common.RoleCommonUser, query)[0]
+		response := callLogHandler(t, GetAllTokenUsage, 10, common.RoleAdminUser, query)[0]
 		require.Equal(t, true, response["success"], response)
 		rows := response["data"].([]any)
 		require.Len(t, rows, tc.startDaysAgo+1)
@@ -215,7 +215,7 @@ func verifyUserTokenUsage(t *testing.T) {
 		if tc.startDaysAgo > 365 {
 			assert.Equal(t, map[string]any{"date": startDate, "input_tokens": float64(71), "output_tokens": float64(19)}, rows[0])
 		}
-		assert.Equal(t, map[string]any{"date": endDate, "input_tokens": float64(3_200_000_000), "output_tokens": float64(12)}, rows[len(rows)-1])
+		assert.Equal(t, map[string]any{"date": endDate, "input_tokens": float64(3_200_000_900), "output_tokens": float64(21)}, rows[len(rows)-1])
 	}
 }
 
@@ -235,7 +235,7 @@ func TestTokenUsageTimeRange(t *testing.T) {
 		"start_date=2024-12-01&end_date=2024-12-09",
 		"start_date=9999-12-01&end_date=9999-12-01",
 	} {
-		response := callLogHandler(t, GetUserTokenUsage, 10, common.RoleCommonUser, query)[0]
+		response := callLogHandler(t, GetAllTokenUsage, 10, common.RoleAdminUser, query)[0]
 		assert.Equal(t, false, response["success"], query)
 	}
 }
