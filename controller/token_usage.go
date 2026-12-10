@@ -2,6 +2,7 @@ package controller
 
 import (
 	"strconv"
+	"strings"
 	"time"
 	_ "time/tzdata"
 
@@ -12,15 +13,120 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+type tokenUsageRange struct {
+	Location       *time.Location
+	Days           int
+	DayStarts      []int64
+	StartTimestamp int64
+	EndTimestamp   int64
+}
+
 func GetAllTokenUsage(c *gin.Context) {
-	const secondsPerDay = 24 * 60 * 60
+	rangeInfo, ok := parseTokenUsageRange(c)
+	if !ok {
+		return
+	}
+	tokenID, valid := tokenUsageIDFilter(c)
+	if !valid {
+		return
+	}
+
+	type dailyUsage struct {
+		Date         string `json:"date"`
+		InputTokens  int64  `json:"input_tokens"`
+		OutputTokens int64  `json:"output_tokens"`
+	}
+	result := make([]dailyUsage, rangeInfo.Days)
+	for i := range rangeInfo.Days {
+		date := time.Unix(rangeInfo.DayStarts[i], 0).In(rangeInfo.Location)
+		result[i].Date = date.Format(time.DateOnly)
+	}
+
 	const queryBatchDays = 366
+	for offset := 0; offset < rangeInfo.Days; offset += queryBatchDays {
+		next := min(offset+queryBatchDays, rangeInfo.Days)
+		batchEnd := rangeInfo.EndTimestamp
+		if next < rangeInfo.Days {
+			batchEnd = min(batchEnd, rangeInfo.DayStarts[next]-1)
+		}
+		rows, err := model.GetTokenUsageByDay(c.Request.Context(), rangeInfo.DayStarts[offset:next], batchEnd, tokenID)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		for _, row := range rows {
+			bucket := &result[offset+row.DayIndex]
+			bucket.InputTokens = row.InputTokens
+			bucket.OutputTokens = row.OutputTokens
+		}
+	}
+	common.ApiSuccess(c, result)
+}
+
+func GetTokenUsageByKey(c *gin.Context) {
+	rangeInfo, ok := parseTokenUsageRange(c)
+	if !ok {
+		return
+	}
+	pageInfo := common.GetPageQuery(c)
+	if pageInfo.Page < 1 || pageInfo.PageSize < 1 || pageInfo.Page-1 > int(^uint(0)>>1)/pageInfo.PageSize {
+		common.ApiErrorT(c, "Invalid page")
+		return
+	}
+
+	filter := model.TokenUsageByKeyFilter{
+		StartTimestamp: rangeInfo.StartTimestamp,
+		EndTimestamp:   rangeInfo.EndTimestamp,
+		SortBy:         c.DefaultQuery("sort_by", "total_tokens"),
+		SortOrder:      c.DefaultQuery("sort_order", "desc"),
+		Offset:         pageInfo.GetStartIdx(),
+		Limit:          pageInfo.GetPageSize(),
+		Username:       c.Query("username"),
+	}
+	keyword := strings.TrimSpace(c.Query("keyword"))
+	if tokenID, err := strconv.Atoi(keyword); err == nil {
+		if tokenID < 0 {
+			common.ApiErrorT(c, "Invalid token ID")
+			return
+		}
+		filter.TokenID = &tokenID
+	} else if len(keyword) > 3 && keyword[:3] == "sk-" {
+		filter.ExactKey = keyword
+	} else {
+		filter.Keyword = keyword
+	}
+
+	items, total, err := model.GetTokenUsageByKey(c.Request.Context(), filter)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	pageInfo.SetTotal(int(total))
+	pageInfo.SetItems(items)
+	common.ApiSuccess(c, pageInfo)
+}
+
+func tokenUsageIDFilter(c *gin.Context) (*int, bool) {
+	value, present := c.GetQuery("token_id")
+	if !present {
+		return nil, true
+	}
+	tokenID, err := strconv.Atoi(value)
+	if err != nil || tokenID < 0 {
+		common.ApiErrorT(c, "Invalid token ID")
+		return nil, false
+	}
+	return &tokenID, true
+}
+
+func parseTokenUsageRange(c *gin.Context) (*tokenUsageRange, bool) {
+	const secondsPerDay = 24 * 60 * 60
 
 	timezone := c.DefaultQuery("timezone", "UTC")
 	location, err := time.LoadLocation(timezone)
 	if err != nil || timezone == "Local" {
 		common.ApiErrorT(c, "Invalid time zone")
-		return
+		return nil, false
 	}
 
 	now := time.Now()
@@ -36,9 +142,8 @@ func GetAllTokenUsage(c *gin.Context) {
 		end, endErr = time.Parse(time.DateOnly, endDate)
 		if startErr != nil || endErr != nil || start.Year() < 1 || start.After(end) || end.After(today) {
 			common.ApiErrorT(c, "Invalid time range")
-			return
+			return nil, false
 		}
-		// The range limit measures the distance between the dates. Both dates get a bucket.
 		spanDays = int((end.Unix() - start.Unix()) / secondsPerDay)
 		days = spanDays + 1
 	} else {
@@ -46,7 +151,7 @@ func GetAllTokenUsage(c *gin.Context) {
 		availableDays := (today.Unix()-time.Time{}.Unix())/secondsPerDay + 1
 		if err != nil || days < 1 || int64(days) > availableDays {
 			common.ApiErrorT(c, "Invalid time range")
-			return
+			return nil, false
 		}
 		end = today
 		spanDays = days
@@ -54,42 +159,22 @@ func GetAllTokenUsage(c *gin.Context) {
 	maxDays := max(1, operation_setting.GetLogSetting().MaxRangeDays)
 	if spanDays > maxDays {
 		common.ApiErrorT(c, "The time range cannot exceed {{days}} days", map[string]any{"days": maxDays})
-		return
+		return nil, false
 	}
 	start = end.AddDate(0, 0, 1-days)
-	endTimestamp := min(now.Unix(), tokenUsageDayStart(end.AddDate(0, 0, 1), location).Unix()-1)
-
-	type dailyUsage struct {
-		Date         string `json:"date"`
-		InputTokens  int64  `json:"input_tokens"`
-		OutputTokens int64  `json:"output_tokens"`
-	}
-	result := make([]dailyUsage, days)
-	starts := make([]int64, days)
+	dayStarts := make([]int64, days)
 	for i := range days {
 		date := start.AddDate(0, 0, i)
-		result[i].Date = date.Format(time.DateOnly)
-		starts[i] = tokenUsageDayStart(date, location).Unix()
+		dayStarts[i] = tokenUsageDayStart(date, location).Unix()
 	}
-	// Each query uses one CASE branch per date. Bound its size for longer ranges.
-	for offset := 0; offset < days; offset += queryBatchDays {
-		next := min(offset+queryBatchDays, days)
-		batchEnd := endTimestamp
-		if next < days {
-			batchEnd = min(batchEnd, starts[next]-1)
-		}
-		rows, err := model.GetTokenUsageByDay(c.Request.Context(), starts[offset:next], batchEnd)
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-		for _, row := range rows {
-			bucket := &result[offset+row.DayIndex]
-			bucket.InputTokens = row.InputTokens
-			bucket.OutputTokens = row.OutputTokens
-		}
-	}
-	common.ApiSuccess(c, result)
+	endTimestamp := min(now.Unix(), tokenUsageDayStart(end.AddDate(0, 0, 1), location).Unix()-1)
+	return &tokenUsageRange{
+		Location:       location,
+		Days:           days,
+		DayStarts:      dayStarts,
+		StartTimestamp: dayStarts[0],
+		EndTimestamp:   endTimestamp,
+	}, true
 }
 
 // tokenUsageDayStart finds the first instant of a calendar date, including

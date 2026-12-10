@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -108,6 +109,7 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			}
 			useLogExportDatabases(t, mainDB, db, mainType, tc.typ)
 			require.NoError(t, mainDB.AutoMigrate(&model.Channel{}))
+			require.NoError(t, mainDB.AutoMigrate(&model.User{}, &model.Token{}))
 			if tc.kind == "clickhouse" {
 				t.Setenv("LOG_SQL_DSN", isolatedDSN)
 				require.NoError(t, model.InitLogDB())
@@ -146,9 +148,107 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, "primary", all[2]["channel_name"])
 			assert.Contains(t, all[2]["other"], "admin_info")
 			assert.Equal(t, true, all[3]["success"])
-			t.Run("token_usage", verifyAllTokenUsage)
+			t.Run("token_usage", func(t *testing.T) {
+				verifyAllTokenUsage(t)
+				verifyTokenUsageByKey(t, mainDB)
+			})
 		})
 	}
+}
+
+func verifyTokenUsageByKey(t *testing.T, mainDB *gorm.DB) {
+	t.Helper()
+	users := []model.User{
+		{Id: 21, Username: "usage-alice", Password: "test-password", AffCode: "usage-alice"},
+		{Id: 22, Username: "usage-bob", Password: "test-password", AffCode: "usage-bob"},
+	}
+	for i := range users {
+		require.NoError(t, mainDB.Create(&users[i]).Error)
+	}
+	tokens := []model.Token{
+		{Id: 101, UserId: 21, Key: "5434d98cab53be6e", Name: "Current API"},
+		{Id: 102, UserId: 22, Key: "phjqycfgunk6606170", Name: "Renamed API"},
+		{Id: 103, UserId: 21, Key: "harddeleted0123456", Name: "Deleted API"},
+	}
+	for i := range tokens {
+		require.NoError(t, mainDB.Create(&tokens[i]).Error)
+	}
+	require.NoError(t, mainDB.Delete(&tokens[1]).Error)
+	require.NoError(t, mainDB.Unscoped().Delete(&tokens[2]).Error)
+
+	now := time.Now().Unix()
+	logs := []model.Log{
+		{UserId: 21, Username: "usage-alice", TokenId: 101, TokenName: "shared snapshot", CreatedAt: now, Type: model.LogTypeConsume, PromptTokens: 10, CompletionTokens: 5, RequestId: "token-use-101-a"},
+		{UserId: 21, Username: "usage-alice", TokenId: 101, TokenName: "older snapshot", CreatedAt: now - 30, Type: model.LogTypeConsume, PromptTokens: 5, RequestId: "token-use-101-b"},
+		{UserId: 22, Username: "usage-bob", TokenId: 102, TokenName: "shared snapshot", CreatedAt: now, Type: model.LogTypeConsume, PromptTokens: 30, CompletionTokens: 4, RequestId: "token-use-102"},
+		{UserId: 21, Username: "usage-alice", TokenId: 103, TokenName: "Deleted snapshot", CreatedAt: now, Type: model.LogTypeConsume, PromptTokens: 4, CompletionTokens: 6, RequestId: "token-use-103"},
+		{UserId: 22, Username: "usage-bob", TokenId: 0, TokenName: "", CreatedAt: now, Type: model.LogTypeConsume, PromptTokens: 1, CompletionTokens: 2, RequestId: "token-use-0"},
+	}
+	for i := range logs {
+		require.NoError(t, model.LOG_DB.Create(&logs[i]).Error)
+	}
+	today := time.Now().UTC().Format(time.DateOnly)
+	baseQuery := "start_date=" + today + "&end_date=" + today + "&timezone=UTC"
+
+	response := callLogHandler(t, GetTokenUsageByKey, 3, common.RoleAdminUser, baseQuery+"&p=1&page_size=2&sort_by=input_tokens&sort_order=asc")[0]
+	require.Equal(t, true, response["success"], response)
+	page := response["data"].(map[string]any)
+	assert.EqualValues(t, 4, page["total"])
+	items := page["items"].([]any)
+	require.Len(t, items, 2)
+	assert.EqualValues(t, 0, items[0].(map[string]any)["token_id"])
+	assert.EqualValues(t, 103, items[1].(map[string]any)["token_id"])
+	assert.Equal(t, false, callLogHandler(t, GetTokenUsageByKey, 3, common.RoleAdminUser, baseQuery+"&p=-1")[0]["success"])
+	assert.Equal(t, false, callLogHandler(t, GetTokenUsageByKey, 3, common.RoleAdminUser, baseQuery+"&page_size=-1")[0]["success"])
+
+	response = callLogHandler(t, GetTokenUsageByKey, 3, common.RoleAdminUser, "start_date=2000-01-01&end_date=2000-01-01&timezone=UTC")[0]
+	require.Equal(t, true, response["success"], response)
+	emptyItems := response["data"].(map[string]any)["items"].([]any)
+	assert.Empty(t, emptyItems)
+
+	response = callLogHandler(t, GetTokenUsageByKey, 3, common.RoleAdminUser, baseQuery+"&keyword=alice")[0]
+	require.Equal(t, true, response["success"], response)
+	items = response["data"].(map[string]any)["items"].([]any)
+	require.Len(t, items, 3)
+	assert.EqualValues(t, 101, items[0].(map[string]any)["token_id"])
+	assert.EqualValues(t, 103, items[1].(map[string]any)["token_id"])
+
+	keySearch := url.QueryEscape("sk-" + tokens[0].Key)
+	response = callLogHandler(t, GetTokenUsageByKey, 3, common.RoleAdminUser, baseQuery+"&keyword="+keySearch)[0]
+	require.Equal(t, true, response["success"], response)
+	items = response["data"].(map[string]any)["items"].([]any)
+	require.Len(t, items, 1)
+	activeKey := items[0].(map[string]any)
+	assert.EqualValues(t, 101, activeKey["token_id"])
+	assert.Equal(t, "Current API", activeKey["token_name"])
+	assert.Equal(t, tokens[0].GetMaskedKey(), activeKey["key_masked"])
+	assert.Equal(t, false, activeKey["deleted"])
+	assert.NotEqual(t, tokens[0].Key, activeKey["key_masked"])
+
+	response = callLogHandler(t, GetTokenUsageByKey, 3, common.RoleAdminUser, baseQuery+"&keyword=shared")[0]
+	require.Equal(t, true, response["success"], response)
+	items = response["data"].(map[string]any)["items"].([]any)
+	require.Len(t, items, 2)
+	softDeleted := items[0].(map[string]any)
+	assert.EqualValues(t, 102, softDeleted["token_id"])
+	assert.Equal(t, "Renamed API", softDeleted["token_name"])
+	assert.Equal(t, true, softDeleted["deleted"])
+
+	response = callLogHandler(t, GetTokenUsageByKey, 3, common.RoleAdminUser, baseQuery+"&keyword=103")[0]
+	require.Equal(t, true, response["success"], response)
+	items = response["data"].(map[string]any)["items"].([]any)
+	require.Len(t, items, 1)
+	hardDeleted := items[0].(map[string]any)
+	assert.Equal(t, "Deleted snapshot", hardDeleted["token_name"])
+	assert.Equal(t, true, hardDeleted["deleted"])
+
+	response = callLogHandler(t, GetAllTokenUsage, 3, common.RoleAdminUser, baseQuery+"&token_id=101")[0]
+	require.Equal(t, true, response["success"], response)
+	daily := response["data"].([]any)
+	require.Len(t, daily, 1)
+	assert.Equal(t, float64(15), daily[0].(map[string]any)["input_tokens"])
+	assert.Equal(t, float64(5), daily[0].(map[string]any)["output_tokens"])
+	assert.Equal(t, false, callLogHandler(t, GetAllTokenUsage, 3, common.RoleAdminUser, baseQuery+"&token_id=-1")[0]["success"])
 }
 
 func verifyAllTokenUsage(t *testing.T) {

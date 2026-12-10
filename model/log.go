@@ -697,8 +697,33 @@ type TokenUsageBucket struct {
 	OutputTokens int64
 }
 
+type TokenUsageByKeyFilter struct {
+	StartTimestamp int64
+	EndTimestamp   int64
+	TokenID        *int
+	ExactKey       string
+	Keyword        string
+	Username       string
+	SortBy         string
+	SortOrder      string
+	Offset         int
+	Limit          int
+}
+
+type TokenUsageByKey struct {
+	TokenID      int    `json:"token_id"`
+	TokenName    string `json:"token_name"`
+	KeyMasked    string `json:"key_masked"`
+	Deleted      bool   `json:"deleted"`
+	UserID       int    `json:"user_id"`
+	Username     string `json:"username"`
+	InputTokens  int64  `json:"input_tokens"`
+	OutputTokens int64  `json:"output_tokens"`
+	TotalTokens  int64  `json:"total_tokens"`
+}
+
 // GetTokenUsageByDay aggregates consumption logs by local day using Unix boundaries.
-func GetTokenUsageByDay(ctx context.Context, dayStarts []int64, end int64) ([]TokenUsageBucket, error) {
+func GetTokenUsageByDay(ctx context.Context, dayStarts []int64, end int64, tokenID *int) ([]TokenUsageBucket, error) {
 	var bucket strings.Builder
 	if len(dayStarts) == 1 {
 		bucket.WriteString("0")
@@ -717,8 +742,12 @@ func GetTokenUsageByDay(ctx context.Context, dayStarts []int64, end int64) ([]To
 		args = append(args, start)
 	}
 	var rows []TokenUsageBucket
-	err := LOG_DB.WithContext(ctx).Model(&Log{}).
-		Where("type = ? AND created_at >= ? AND created_at <= ?", LogTypeConsume, dayStarts[0], end).
+	query := LOG_DB.WithContext(ctx).Model(&Log{}).
+		Where("type = ? AND created_at >= ? AND created_at <= ?", LogTypeConsume, dayStarts[0], end)
+	if tokenID != nil {
+		query = query.Where("token_id = ?", *tokenID)
+	}
+	err := query.
 		Select(bucket.String()+" AS day_index, COALESCE(SUM(prompt_tokens), 0) AS input_tokens, COALESCE(SUM(completion_tokens), 0) AS output_tokens", args...).
 		Group("day_index").Scan(&rows).Error
 	if err != nil {
@@ -726,6 +755,164 @@ func GetTokenUsageByDay(ctx context.Context, dayStarts []int64, end int64) ([]To
 		return nil, common.NewMessage("Failed to query statistics")
 	}
 	return rows, nil
+}
+
+func GetTokenUsageByKey(ctx context.Context, filter TokenUsageByKeyFilter) ([]TokenUsageByKey, int64, error) {
+	if filter.Limit <= 0 || filter.Limit > 100 {
+		filter.Limit = 100
+	}
+	if filter.Offset < 0 {
+		filter.Offset = 0
+	}
+	if filter.SortBy != "input_tokens" && filter.SortBy != "output_tokens" {
+		filter.SortBy = "total_tokens"
+	}
+	if filter.SortOrder != "asc" {
+		filter.SortOrder = "desc"
+	}
+
+	if filter.ExactKey != "" {
+		key := strings.TrimPrefix(filter.ExactKey, "sk-")
+		keyColumn := commonKeyCol
+		if keyColumn == "" {
+			if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+				keyColumn = `"key"`
+			} else {
+				keyColumn = "`key`"
+			}
+		}
+		var token Token
+		result := DB.Unscoped().Model(&Token{}).Select("id").Where(keyColumn+" = ?", key).Limit(1).Find(&token)
+		if result.Error != nil {
+			common.SysError(common.LogText("failed to resolve token usage key: %s", result.Error.Error()))
+			return nil, 0, common.NewMessage("Failed to query statistics")
+		}
+		if result.RowsAffected == 0 {
+			return []TokenUsageByKey{}, 0, nil
+		}
+		filter.TokenID = &token.Id
+	}
+
+	baseQuery := LOG_DB.WithContext(ctx).Model(&Log{}).
+		Where("logs.type = ? AND logs.created_at >= ? AND logs.created_at <= ?", LogTypeConsume, filter.StartTimestamp, filter.EndTimestamp)
+	if filter.TokenID != nil {
+		baseQuery = baseQuery.Where("logs.token_id = ?", *filter.TokenID)
+	}
+	if filter.Username != "" {
+		query, err := applyExplicitLogTextFilter(baseQuery, "logs.username", filter.Username)
+		if err != nil {
+			return nil, 0, err
+		}
+		baseQuery = query
+	}
+	if filter.Keyword != "" {
+		pattern := "%" + filter.Keyword + "%"
+		nameCondition, namePattern, err := buildLogLikeCondition("logs.token_name", pattern)
+		if err != nil {
+			return nil, 0, err
+		}
+		usernameCondition, usernamePattern, err := buildLogLikeCondition("logs.username", pattern)
+		if err != nil {
+			return nil, 0, err
+		}
+		baseQuery = baseQuery.Where("("+nameCondition+" OR "+usernameCondition+")", namePattern, usernamePattern)
+	}
+
+	var total int64
+	if err := baseQuery.Session(&gorm.Session{}).Select("COUNT(DISTINCT logs.token_id)").Scan(&total).Error; err != nil {
+		common.SysError(common.LogText("failed to count token usage by key: %s", err.Error()))
+		return nil, 0, common.NewMessage("Failed to query statistics")
+	}
+
+	sortExpressions := map[string]string{
+		"total_tokens":  "(COALESCE(SUM(logs.prompt_tokens), 0) + COALESCE(SUM(logs.completion_tokens), 0))",
+		"input_tokens":  "COALESCE(SUM(logs.prompt_tokens), 0)",
+		"output_tokens": "COALESCE(SUM(logs.completion_tokens), 0)",
+	}
+	order := sortExpressions[filter.SortBy] + " " + strings.ToUpper(filter.SortOrder) + ", logs.token_id ASC"
+	rows := make([]TokenUsageByKey, 0)
+	err := baseQuery.
+		Select("logs.token_id AS token_id, MAX(logs.user_id) AS user_id, MAX(logs.username) AS username, MAX(logs.token_name) AS token_name, COALESCE(SUM(logs.prompt_tokens), 0) AS input_tokens, COALESCE(SUM(logs.completion_tokens), 0) AS output_tokens, " + sortExpressions["total_tokens"] + " AS total_tokens").
+		Group("logs.token_id").Order(order).Limit(filter.Limit).Offset(filter.Offset).Scan(&rows).Error
+	if err != nil {
+		common.SysError(common.LogText("failed to query token usage by key: %s", err.Error()))
+		return nil, 0, common.NewMessage("Failed to query statistics")
+	}
+
+	if len(rows) == 0 {
+		return rows, total, nil
+	}
+	tokenIDs := make([]int, 0, len(rows))
+	userIDs := make([]int, 0, len(rows))
+	for i := range rows {
+		if rows[i].TokenID != 0 {
+			tokenIDs = append(tokenIDs, rows[i].TokenID)
+		}
+		if rows[i].UserID != 0 {
+			userIDs = append(userIDs, rows[i].UserID)
+		}
+	}
+
+	type tokenMetadata struct {
+		Id        int
+		UserId    int
+		Name      string
+		Key       string
+		DeletedAt gorm.DeletedAt
+	}
+	var tokens []tokenMetadata
+	if len(tokenIDs) > 0 {
+		keyColumn := commonKeyCol
+		if keyColumn == "" {
+			if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+				keyColumn = `"key"`
+			} else {
+				keyColumn = "`key`"
+			}
+		}
+		if err := DB.Unscoped().Model(&Token{}).Select("id", "user_id", "name", keyColumn, "deleted_at").Where("id IN ?", tokenIDs).Find(&tokens).Error; err != nil {
+			common.SysError(common.LogText("failed to load token usage metadata: %s", err.Error()))
+			return nil, 0, common.NewMessage("Failed to query statistics")
+		}
+	}
+	for _, token := range tokens {
+		if token.UserId != 0 {
+			userIDs = append(userIDs, token.UserId)
+		}
+	}
+	var users []User
+	if len(userIDs) > 0 {
+		if err := DB.Unscoped().Select("id", "username").Where("id IN ?", userIDs).Find(&users).Error; err != nil {
+			common.SysError(common.LogText("failed to load token usage users: %s", err.Error()))
+			return nil, 0, common.NewMessage("Failed to query statistics")
+		}
+	}
+	tokensByID := make(map[int]tokenMetadata, len(tokens))
+	for _, token := range tokens {
+		tokensByID[token.Id] = token
+	}
+	usersByID := make(map[int]string, len(users))
+	for _, user := range users {
+		usersByID[user.Id] = user.Username
+	}
+	for i := range rows {
+		row := &rows[i]
+		row.TotalTokens = row.InputTokens + row.OutputTokens
+		if token, ok := tokensByID[row.TokenID]; ok {
+			row.TokenName = token.Name
+			row.KeyMasked = (&Token{Key: token.Key}).GetMaskedKey()
+			row.Deleted = token.DeletedAt.Valid
+			if token.UserId != 0 {
+				row.UserID = token.UserId
+			}
+		} else if row.TokenID != 0 {
+			row.Deleted = true
+		}
+		if username, ok := usersByID[row.UserID]; ok {
+			row.Username = username
+		}
+	}
+	return rows, total, nil
 }
 
 func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {

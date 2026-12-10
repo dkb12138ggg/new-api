@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import { ArrowDownToLine, ArrowUpFromLine, BarChart3 } from 'lucide-react'
-import { lazy, Suspense, useMemo, useState } from 'react'
+import { lazy, Suspense, useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { z } from 'zod'
 
@@ -27,6 +27,8 @@ import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { SectionPageLayout } from '@/components/layout'
 import { LoadingState } from '@/components/loading-state'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { PanelWrapper } from '@/features/dashboard/components/ui/panel-wrapper'
 import { StatCard } from '@/features/dashboard/components/ui/stat-card'
@@ -39,6 +41,8 @@ import { formatDateStr, formatNumber } from '@/lib/format'
 import { ROLE } from '@/lib/roles'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
+
+import { TokenUsageByKeyView, type TokenUsageByKey } from './by-key-view'
 
 const TrendChart = lazy(() => import('./trend-chart'))
 const dailyUsageSchema = z
@@ -84,6 +88,10 @@ export function TokenUsage() {
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const [selection, setSelection] = useState<{ start: Date; end: Date }>()
   const [weekly, setWeekly] = useState(true)
+  const [view, setView] = useState<'period' | 'key'>('period')
+  const [selectedToken, setSelectedToken] = useState<TokenUsageByKey | null>(
+    null
+  )
   const { status, loading: statusLoading } = useStatus()
   const adminId = useAuthStore((s) => {
     const user = s.auth.user
@@ -98,16 +106,32 @@ export function TokenUsage() {
   const startDate = formatDateStr(start)
   const endDate = formatDateStr(end)
   const usage = useQuery({
-    queryKey: ['token-usage', adminId, startDate, endDate, timezone],
-    enabled: adminId !== undefined && !statusLoading,
+    queryKey: [
+      'token-usage',
+      adminId,
+      startDate,
+      endDate,
+      timezone,
+      selectedToken?.token_id,
+    ],
+    enabled: view === 'period' && adminId !== undefined && !statusLoading,
     queryFn: async ({ signal }) => {
       const { data } = await api.get('/api/log/token-usage', {
-        params: { start_date: startDate, end_date: endDate, timezone },
+        params: {
+          start_date: startDate,
+          end_date: endDate,
+          timezone,
+          token_id: selectedToken?.token_id,
+        },
         signal,
       })
       return dailyUsageSchema.parse(requireServerSuccess(data).data)
     },
   })
+  const handleViewTrend = useCallback((token: TokenUsageByKey) => {
+    setSelectedToken(token)
+    setView('period')
+  }, [])
   const periods = useMemo(
     () => groupUsage(usage.data ?? [], weekly),
     [usage.data, weekly]
@@ -132,6 +156,18 @@ export function TokenUsage() {
     <SectionPageLayout stackActionsOnMobile>
       <SectionPageLayout.Title>{t('Token Usage')}</SectionPageLayout.Title>
       <SectionPageLayout.Actions>
+        <ToggleGroup
+          aria-label={t('Usage View')}
+          size='sm'
+          variant='outline'
+          value={[view]}
+          onValueChange={([value]) => {
+            if (value === 'period' || value === 'key') setView(value)
+          }}
+        >
+          <ToggleGroupItem value='period'>{t('By Period')}</ToggleGroupItem>
+          <ToggleGroupItem value='key'>{t('By Key')}</ToggleGroupItem>
+        </ToggleGroup>
         <CompactDateTimeRangePicker
           dateOnly
           start={start}
@@ -156,109 +192,156 @@ export function TokenUsage() {
             }
           }}
         />
-        <ToggleGroup
-          aria-label={t('Period')}
-          size='sm'
-          variant='outline'
-          value={[weekly ? 'weekly' : 'monthly']}
-          onValueChange={([value]) => {
-            if (value) setWeekly(value === 'weekly')
-          }}
-        >
-          <ToggleGroupItem value='weekly'>{t('Weekly')}</ToggleGroupItem>
-          <ToggleGroupItem value='monthly'>{t('Monthly')}</ToggleGroupItem>
-        </ToggleGroup>
+        {view === 'period' && (
+          <ToggleGroup
+            aria-label={t('Period')}
+            size='sm'
+            variant='outline'
+            value={[weekly ? 'weekly' : 'monthly']}
+            onValueChange={([value]) => {
+              if (value) setWeekly(value === 'weekly')
+            }}
+          >
+            <ToggleGroupItem value='weekly'>{t('Weekly')}</ToggleGroupItem>
+            <ToggleGroupItem value='monthly'>{t('Monthly')}</ToggleGroupItem>
+          </ToggleGroup>
+        )}
       </SectionPageLayout.Actions>
       <SectionPageLayout.Content>
-        {usage.isPending && (
-          <div role='status'>
-            <LoadingState />
-          </div>
-        )}
-        {usage.isError && (
-          <ErrorState
-            title={t('Failed to query statistics')}
-            onRetry={() => void usage.refetch()}
+        {view === 'key' ? (
+          <TokenUsageByKeyView
+            adminId={adminId}
+            enabled={!statusLoading}
+            startDate={startDate}
+            endDate={endDate}
+            timezone={timezone}
+            locale={locale}
+            onViewTrend={handleViewTrend}
           />
-        )}
-        {!usage.isError && firstPeriod && lastPeriod && (
+        ) : (
           <div className='space-y-4'>
-            <div className='bg-card grid divide-y rounded-xl border sm:grid-cols-3 sm:divide-x sm:divide-y-0'>
-              {metrics.map((metric) => (
-                <div key={metric.title} className='min-w-0 p-3 sm:p-4'>
-                  <StatCard
-                    compactMobile
-                    title={metric.title}
-                    value={formatNumber(metric.value, locale)}
-                    icon={metric.icon}
-                    description={rangeLabel(firstPeriod.start, lastPeriod.end)}
-                  />
-                </div>
-              ))}
-            </div>
-            {input + output === 0 ? (
-              <EmptyState bordered title={t('No token usage recorded')} />
-            ) : (
-              <>
-                <PanelWrapper
-                  title={t('Usage Trend')}
-                  description={
-                    weekly
-                      ? t('Weeks start on Monday · {{timezone}}', { timezone })
-                      : timezone
-                  }
+            {selectedToken && (
+              <div className='flex flex-wrap items-center gap-2'>
+                <Badge variant='secondary'>
+                  {t('Viewing trends for {{key}}', {
+                    key:
+                      selectedToken.token_id === 0
+                        ? t('No Key / System')
+                        : selectedToken.token_name,
+                  })}
+                </Badge>
+                {selectedToken.key_masked && (
+                  <code className='text-muted-foreground text-xs'>
+                    {selectedToken.key_masked}
+                  </code>
+                )}
+                <Button
+                  variant='ghost'
+                  size='sm'
+                  onClick={() => setSelectedToken(null)}
                 >
-                  <Suspense
-                    fallback={<LoadingState className='h-64 sm:h-80' />}
-                  >
-                    <TrendChart periods={periods} weekly={weekly} />
-                  </Suspense>
-                </PanelWrapper>
-                <StaticDataTable
-                  data={[...periods].reverse()}
-                  getRowKey={(period) => period.start}
-                  className='overflow-x-auto'
-                  containerProps={{
-                    tabIndex: 0,
-                    role: 'region',
-                    'aria-label': t('Token Usage'),
-                  }}
-                  tableClassName='[&_td:first-child_div]:whitespace-normal [&_th]:whitespace-normal'
-                  tableProps={{
-                    withContainer: false,
-                    'aria-label': t('Token Usage'),
-                  }}
-                  columns={[
-                    {
-                      id: 'period',
-                      header: t('Period'),
-                      cell: (period) => rangeLabel(period.start, period.end),
-                    },
-                    {
-                      id: 'input',
-                      header: t('Input Tokens'),
-                      className: 'text-right',
-                      cellClassName: 'text-right tabular-nums',
-                      cell: (period) => formatNumber(period.input, locale),
-                    },
-                    {
-                      id: 'output',
-                      header: t('Output Tokens'),
-                      className: 'text-right',
-                      cellClassName: 'text-right tabular-nums',
-                      cell: (period) => formatNumber(period.output, locale),
-                    },
-                    {
-                      id: 'total',
-                      header: t('Total Tokens'),
-                      className: 'text-right',
-                      cellClassName: 'text-right font-semibold tabular-nums',
-                      cell: (period) =>
-                        formatNumber(period.input + period.output, locale),
-                    },
-                  ]}
-                />
-              </>
+                  {t('Clear key filter')}
+                </Button>
+              </div>
+            )}
+            {usage.isPending && (
+              <div role='status'>
+                <LoadingState />
+              </div>
+            )}
+            {usage.isError && (
+              <ErrorState
+                title={t('Failed to query statistics')}
+                onRetry={() => void usage.refetch()}
+              />
+            )}
+            {!usage.isError && firstPeriod && lastPeriod && (
+              <div className='space-y-4'>
+                <div className='bg-card grid divide-y rounded-xl border sm:grid-cols-3 sm:divide-x sm:divide-y-0'>
+                  {metrics.map((metric) => (
+                    <div key={metric.title} className='min-w-0 p-3 sm:p-4'>
+                      <StatCard
+                        compactMobile
+                        title={metric.title}
+                        value={formatNumber(metric.value, locale)}
+                        icon={metric.icon}
+                        description={rangeLabel(
+                          firstPeriod.start,
+                          lastPeriod.end
+                        )}
+                      />
+                    </div>
+                  ))}
+                </div>
+                {input + output === 0 ? (
+                  <EmptyState bordered title={t('No token usage recorded')} />
+                ) : (
+                  <>
+                    <PanelWrapper
+                      title={t('Usage Trend')}
+                      description={
+                        weekly
+                          ? t('Weeks start on Monday · {{timezone}}', {
+                              timezone,
+                            })
+                          : timezone
+                      }
+                    >
+                      <Suspense
+                        fallback={<LoadingState className='h-64 sm:h-80' />}
+                      >
+                        <TrendChart periods={periods} weekly={weekly} />
+                      </Suspense>
+                    </PanelWrapper>
+                    <StaticDataTable
+                      data={[...periods].reverse()}
+                      getRowKey={(period) => period.start}
+                      className='overflow-x-auto'
+                      containerProps={{
+                        tabIndex: 0,
+                        role: 'region',
+                        'aria-label': t('Token Usage'),
+                      }}
+                      tableClassName='[&_td:first-child_div]:whitespace-normal [&_th]:whitespace-normal'
+                      tableProps={{
+                        withContainer: false,
+                        'aria-label': t('Token Usage'),
+                      }}
+                      columns={[
+                        {
+                          id: 'period',
+                          header: t('Period'),
+                          cell: (period) =>
+                            rangeLabel(period.start, period.end),
+                        },
+                        {
+                          id: 'input',
+                          header: t('Input Tokens'),
+                          className: 'text-right',
+                          cellClassName: 'text-right tabular-nums',
+                          cell: (period) => formatNumber(period.input, locale),
+                        },
+                        {
+                          id: 'output',
+                          header: t('Output Tokens'),
+                          className: 'text-right',
+                          cellClassName: 'text-right tabular-nums',
+                          cell: (period) => formatNumber(period.output, locale),
+                        },
+                        {
+                          id: 'total',
+                          header: t('Total Tokens'),
+                          className: 'text-right',
+                          cellClassName:
+                            'text-right font-semibold tabular-nums',
+                          cell: (period) =>
+                            formatNumber(period.input + period.output, locale),
+                        },
+                      ]}
+                    />
+                  </>
+                )}
+              </div>
             )}
           </div>
         )}

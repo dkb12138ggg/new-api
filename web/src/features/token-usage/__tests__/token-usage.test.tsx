@@ -58,6 +58,54 @@ function renderTokenUsage() {
   return client
 }
 
+const keyUsageItems = [
+  {
+    token_id: 42,
+    token_name: 'production',
+    key_masked: 'sk-abcd**********wxyz',
+    deleted: false,
+    user_id: 7,
+    username: 'alice',
+    input_tokens: 1200000,
+    output_tokens: 350000,
+    total_tokens: 1550000,
+  },
+  {
+    token_id: 43,
+    token_name: 'old key',
+    key_masked: 'sk-efgh**********uvwx',
+    deleted: true,
+    user_id: 8,
+    username: 'bob',
+    input_tokens: 80,
+    output_tokens: 20,
+    total_tokens: 100,
+  },
+  {
+    token_id: 0,
+    token_name: '',
+    key_masked: '',
+    deleted: false,
+    user_id: 7,
+    username: 'alice',
+    input_tokens: 5,
+    output_tokens: 3,
+    total_tokens: 8,
+  },
+]
+
+function tokenUsageByKeyResponse(total = keyUsageItems.length) {
+  return {
+    success: true,
+    data: {
+      page: 1,
+      page_size: 20,
+      total,
+      items: keyUsageItems,
+    },
+  }
+}
+
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
@@ -259,6 +307,130 @@ it('retries a failed request and shows the empty state when no tokens were recor
     await userEvent.click(screen.getByRole('button', { name: 'Retry' }))
     expect(await screen.findByText('No token usage recorded')).toBeTruthy()
     expect(screen.queryByRole('table')).toBeNull()
+  } finally {
+    client.clear()
+  }
+})
+
+it('switches to the Key view and renders masked, deleted, and system entries', async () => {
+  vi.spyOn(api, 'get').mockImplementation(async (url) => ({
+    data:
+      url === '/api/status'
+        ? { success: true, data: { log_max_range_days: 30 } }
+        : tokenUsageByKeyResponse(),
+  }))
+  const client = renderTokenUsage()
+  try {
+    await userEvent.click(screen.getByRole('button', { name: 'By Key' }))
+    await screen.findByText('sk-abcd**********wxyz')
+
+    const table = screen.getByRole('table')
+    expect(within(table).getByText('production')).toBeTruthy()
+    expect(within(table).getByText('Deleted')).toBeTruthy()
+    expect(within(table).getByText('No Key / System')).toBeTruthy()
+    expect(within(table).queryByText('sk-abcdefghijkwxyz')).toBeNull()
+  } finally {
+    client.clear()
+  }
+})
+
+it('sends Key search, server sorting, and pagination to the API', async () => {
+  const request = vi.spyOn(api, 'get').mockImplementation(async (url) => ({
+    data:
+      url === '/api/status'
+        ? { success: true, data: { log_max_range_days: 30 } }
+        : tokenUsageByKeyResponse(21),
+  }))
+  const client = renderTokenUsage()
+  try {
+    await userEvent.click(screen.getByRole('button', { name: 'By Key' }))
+    await screen.findByText('production')
+
+    const search = screen.getByPlaceholderText(
+      'Search by key name, username, or full API key...'
+    )
+    fireEvent.change(search, { target: { value: 'alice' } })
+    await waitFor(() => {
+      expect(request).toHaveBeenCalledWith(
+        '/api/log/token-usage/by-key',
+        expect.objectContaining({
+          params: expect.objectContaining({ keyword: 'alice', p: 1 }),
+        })
+      )
+    })
+
+    await userEvent.click(screen.getByRole('button', { name: 'Total Tokens' }))
+    await userEvent.click(await screen.findByRole('menuitem', { name: 'Asc' }))
+    await waitFor(() => {
+      expect(request).toHaveBeenLastCalledWith(
+        '/api/log/token-usage/by-key',
+        expect.objectContaining({
+          params: expect.objectContaining({
+            sort_by: 'total_tokens',
+            sort_order: 'asc',
+          }),
+        })
+      )
+    })
+
+    await userEvent.click(
+      await screen.findByRole('button', { name: /Go to page 2/ })
+    )
+    await waitFor(() => {
+      expect(request).toHaveBeenLastCalledWith(
+        '/api/log/token-usage/by-key',
+        expect.objectContaining({ params: expect.objectContaining({ p: 2 }) })
+      )
+    })
+  } finally {
+    client.clear()
+  }
+})
+
+it('drills into one Key trend and clears the selected Key filter', async () => {
+  const request = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/status') {
+      return { data: { success: true, data: { log_max_range_days: 30 } } }
+    }
+    if (url === '/api/log/token-usage/by-key') {
+      return { data: tokenUsageByKeyResponse() }
+    }
+    return {
+      data: {
+        success: true,
+        data: [{ date: '2026-12-10', input_tokens: 12, output_tokens: 3 }],
+      },
+    }
+  })
+  const client = renderTokenUsage()
+  try {
+    await userEvent.click(screen.getByRole('button', { name: 'By Key' }))
+    const table = await screen.findByRole('table')
+    await userEvent.click(
+      within(table).getAllByRole('button', { name: 'View Trend' })[0]
+    )
+
+    await waitFor(() => {
+      expect(request).toHaveBeenCalledWith(
+        '/api/log/token-usage',
+        expect.objectContaining({
+          params: expect.objectContaining({ token_id: 42 }),
+        })
+      )
+    })
+    expect(screen.getByText('Viewing trends for production')).toBeTruthy()
+
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Clear key filter' })
+    )
+    await waitFor(() => {
+      expect(request).toHaveBeenLastCalledWith(
+        '/api/log/token-usage',
+        expect.objectContaining({
+          params: expect.not.objectContaining({ token_id: expect.anything() }),
+        })
+      )
+    })
   } finally {
     client.clear()
   }
