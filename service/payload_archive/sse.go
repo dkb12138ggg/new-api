@@ -3,6 +3,7 @@ package payload_archive
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"errors"
 	"io"
 	"strings"
@@ -21,9 +22,14 @@ func (c *Capture) normalizeSSEResponse() {
 	if err != nil {
 		return
 	}
+	sseReader, err := gzip.NewReader(reader)
+	if err != nil {
+		_ = reader.Close()
+		return
+	}
 	normalized := SpillBuffer{store: c.store}
-	truncated, normalizeErr := writeSSEArchive(reader, &normalized, c.job.meta.ResponseTruncated, c.store.cfg.MaxBodyBytes)
-	normalizeErr = errors.Join(normalizeErr, reader.Close())
+	truncated, normalizeErr := writeSSEArchive(sseReader, &normalized, c.job.meta.ResponseTruncated, c.store.cfg.MaxBodyBytes)
+	normalizeErr = errors.Join(normalizeErr, sseReader.Close(), reader.Close())
 	if normalizeErr == nil {
 		normalizeErr = normalized.CloseWrite()
 	}
