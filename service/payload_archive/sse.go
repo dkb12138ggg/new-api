@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
 )
 
 type archivedSSEEvent struct {
@@ -17,6 +18,9 @@ type archivedSSEEvent struct {
 }
 
 func (c *Capture) normalizeSSEResponse() {
+	if c.job.meta.ResponseContentEncoding != "" {
+		return
+	}
 	response := &c.job.response
 	reader, _, err := response.OpenReader()
 	if err != nil {
@@ -28,7 +32,8 @@ func (c *Capture) normalizeSSEResponse() {
 		return
 	}
 	normalized := SpillBuffer{store: c.store}
-	truncated, normalizeErr := writeSSEArchive(sseReader, &normalized, c.job.meta.ResponseTruncated, c.store.cfg.MaxBodyBytes)
+	meta := &c.job.meta
+	truncated, normalizeErr := c.writeSSEArchive(reader, sseReader, &normalized)
 	normalizeErr = errors.Join(normalizeErr, sseReader.Close(), reader.Close())
 	if normalizeErr == nil {
 		normalizeErr = normalized.CloseWrite()
@@ -40,40 +45,85 @@ func (c *Capture) normalizeSSEResponse() {
 
 	response.cleanup()
 	c.job.response = normalized
-	c.job.meta.ResponseContentType = "application/json"
-	c.job.meta.ResponseContentEncoding = ""
-	c.job.meta.ResponseTruncated = c.job.meta.ResponseTruncated || truncated
+	meta.ResponseContentType = "application/json"
+	meta.ResponseTruncated = meta.ResponseTruncated || truncated
 }
 
-func writeSSEArchive(source io.Reader, destination *SpillBuffer, sourceTruncated bool, maxBodyBytes int64) (bool, error) {
+var errUnmergeableSSE = errors.New("cannot merge SSE into a response object")
+
+func (c *Capture) writeSSEArchive(compressed readSeekCloser, source *gzip.Reader, destination *SpillBuffer) (bool, error) {
+	meta, store := &c.job.meta, c.store
+	limit := store.cfg.MaxBodyBytes
+	input := &cancelReader{ctx: store.ctx, r: source}
+	var chat chatArchive
+	var finalResponse common.RawMessage
+	var merge func(string, string) error
+	switch types.RelayFormat(meta.Format) {
+	case types.RelayFormatOpenAI:
+		merge = chat.addChunk
+	case types.RelayFormatOpenAIResponses:
+		merge = func(_ string, payload string) error {
+			var event struct {
+				Type     string            `json:"type"`
+				Response common.RawMessage `json:"response"`
+			}
+			if err := common.UnmarshalJsonStr(payload, &event); err != nil {
+				return errUnmergeableSSE
+			}
+			switch event.Type {
+			case "response.completed", "response.done", "response.incomplete", "response.failed":
+				var response struct {
+					Output common.RawMessage `json:"output"`
+				}
+				if common.Unmarshal(event.Response, &response) == nil && common.GetJsonType(response.Output) == "array" {
+					finalResponse = event.Response
+				}
+			}
+			return nil
+		}
+	}
+	if merge != nil {
+		var reserved int64
+		defer func() { store.memory.Add(-reserved) }()
+		err := scanSSE(input, meta.ResponseTruncated, limit, func(event, payload string) error {
+			// Account for decoded chunks, accumulated fields and JSON output.
+			size := 4 * int64(len(payload))
+			if !reserve(&store.memory, store.cfg.MaxMemoryBytes, size) {
+				return errUnmergeableSSE
+			}
+			reserved += size
+			return merge(event, payload)
+		})
+		if err == nil && len(chat.choices) != 0 {
+			finalResponse, err = chat.response()
+		}
+		if err == nil && len(finalResponse) != 0 && (limit == 0 || int64(len(finalResponse)) <= limit) {
+			return false, destination.append(finalResponse)
+		}
+		if err != nil && !errors.Is(err, errUnmergeableSSE) {
+			return false, err
+		}
+		chat, finalResponse = chatArchive{}, nil
+		store.memory.Add(-reserved)
+		reserved = 0
+		if _, err := compressed.Seek(0, io.SeekStart); err != nil {
+			return false, err
+		}
+		if err := source.Reset(compressed); err != nil {
+			return false, err
+		}
+	}
+	return writeSSEEvents(input, destination, meta.ResponseTruncated, limit)
+}
+
+func writeSSEEvents(source io.Reader, destination *SpillBuffer, sourceTruncated bool, maxBodyBytes int64) (bool, error) {
 	if err := destination.append([]byte{'['}); err != nil {
 		return false, err
 	}
 	written := int64(1)
 	emitted := false
 	outputTruncated := false
-	stopped := false
-	var eventName string
-	var dataLines []string
-	hasData := false
-
-	flushEvent := func() error {
-		if !hasData {
-			eventName, dataLines = "", nil
-			return nil
-		}
-		payload := ""
-		if len(dataLines) == 1 {
-			payload = dataLines[0]
-		} else {
-			payload = strings.Join(dataLines, "\n")
-		}
-		event := eventName
-		eventName, dataLines, hasData = "", nil, false
-		if payload == "[DONE]" {
-			return nil
-		}
-
+	err := scanSSE(source, sourceTruncated, maxBodyBytes, func(event, payload string) error {
 		var data common.RawMessage
 		if err := common.Unmarshal([]byte(payload), &data); err != nil {
 			var marshalErr error
@@ -91,8 +141,8 @@ func writeSSEArchive(source io.Reader, destination *SpillBuffer, sourceTruncated
 			extra++
 		}
 		if maxBodyBytes > 0 && written+extra > max(2, maxBodyBytes) {
-			outputTruncated, stopped = true, true
-			return nil
+			outputTruncated = true
+			return io.EOF
 		}
 		if emitted {
 			if err := destination.append([]byte{','}); err != nil {
@@ -106,6 +156,30 @@ func writeSSEArchive(source io.Reader, destination *SpillBuffer, sourceTruncated
 		written += int64(len(encoded))
 		emitted = true
 		return nil
+	})
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	if err := destination.append([]byte{']'}); err != nil {
+		return false, err
+	}
+	return outputTruncated, nil
+}
+
+func scanSSE(source io.Reader, sourceTruncated bool, maxBodyBytes int64, emit func(event, payload string) error) error {
+	var eventName string
+	var dataLines []string
+	flushEvent := func() error {
+		event, lines := eventName, dataLines
+		eventName, dataLines = "", nil
+		if len(lines) == 0 {
+			return nil
+		}
+		payload := strings.Join(lines, "\n")
+		if payload == "[DONE]" {
+			return nil
+		}
+		return emit(event, payload)
 	}
 
 	maxTokenSize := int(^uint(0) >> 1)
@@ -120,10 +194,7 @@ func writeSSEArchive(source io.Reader, destination *SpillBuffer, sourceTruncated
 		line := scanner.Bytes()
 		if len(line) == 0 {
 			if err := flushEvent(); err != nil {
-				return false, err
-			}
-			if stopped {
-				break
+				return err
 			}
 			continue
 		}
@@ -136,22 +207,16 @@ func writeSSEArchive(source io.Reader, destination *SpillBuffer, sourceTruncated
 		case "event":
 			eventName = string(value)
 		case "data":
-			hasData = true
 			dataLines = append(dataLines, string(value))
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return false, err
+		return err
 	}
-	if !stopped && !sourceTruncated {
-		if err := flushEvent(); err != nil {
-			return false, err
-		}
+	if !sourceTruncated {
+		return flushEvent()
 	}
-	if err := destination.append([]byte{']'}); err != nil {
-		return false, err
-	}
-	return outputTruncated, nil
+	return nil
 }
 
 func splitSSELines(data []byte, atEOF bool) (advance int, token []byte, err error) {

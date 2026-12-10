@@ -163,6 +163,94 @@ func TestArchiveLimitsAndRedactsWithoutChangingClientResponse(t *testing.T) {
 	assert.Zero(t, store.memory.Load())
 }
 
+func TestArchiveSSEStoresNonStreamingResponse(t *testing.T) {
+	const chatStart = "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1733800000,\"model\":\"gpt-4o\",\"choices\":[\n" +
+		"data: {\"index\":1,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\"}}]}}," +
+		"{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"API 是\"},\"logprobs\":{\"content\":[{\"token\":\"API\"}]},\"finish_reason\":null}]}\r\n\r\n"
+	const chatEnd = `data: {"object":"chat.completion.chunk","choices":[{"index":1,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"key\":1}"}}]},"finish_reason":"tool_calls"},{"index":0,"delta":{"content":"接口。"},"logprobs":{"content":[{"token":"接口"}]},"finish_reason":"stop"}]}` + "\r\r"
+	const chatUsage = `data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":28,"completion_tokens":19,"total_tokens":47,"completion_tokens_details":{"reasoning_tokens":5}}}` + "\n\n"
+	const response = `{"id":"resp_1","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"接口。"}]}]}`
+	type uploadedObject struct {
+		path string
+		body []byte
+	}
+	uploads := make(chan uploadedObject, 2)
+	storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		uploads <- uploadedObject{path: r.URL.Path, body: body}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer storage.Close()
+	store := archiveFixture(t, storage.URL, 1)
+	for _, tc := range []struct {
+		name, format, stream, want string
+		limit                      int64
+	}{
+		{
+			name: "chat choices and final usage", format: "openai", stream: chatStart + chatEnd + chatUsage + "data: [DONE]\n\n",
+			want: `{"id":"chatcmpl-1","object":"chat.completion","created":1733800000,"model":"gpt-4o","choices":[
+				{"index":0,"message":{"role":"assistant","content":"API 是接口。"},"logprobs":{"content":[{"token":"API"},{"token":"接口"}]},"finish_reason":"stop"},
+				{"index":1,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"key\":1}"}}]},"logprobs":null,"finish_reason":"tool_calls"}],
+				"usage":{"prompt_tokens":28,"completion_tokens":19,"total_tokens":47,"completion_tokens_details":{"reasoning_tokens":5}}}`,
+		},
+		{
+			name: "cut off chat event", format: "openai", stream: chatStart + chatEnd, limit: int64(len(chatStart) + 128),
+			want: `{"id":"chatcmpl-1","object":"chat.completion","created":1733800000,"model":"gpt-4o","choices":[
+				{"index":0,"message":{"role":"assistant","content":"API 是"},"logprobs":{"content":[{"token":"API"}]},"finish_reason":null},
+				{"index":1,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{"}}]},"logprobs":null,"finish_reason":null}]}`,
+		},
+		{
+			name: "responses final object", format: "openai_responses", want: response,
+			stream: "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"接口。\"}\n\n" +
+				"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":" + response + "}\n\n",
+		},
+		{
+			name: "unrecognized event is preserved", format: "openai", stream: "event: custom\ndata: {\"type\":\"custom\"}\n\n",
+			want: `[{"event":"custom","data":{"type":"custom"}}]`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store.cfg.MaxBodyBytes = tc.limit
+			writer := httptest.NewRecorder()
+			c := archiveContext(t, writer, "")
+			capture := Begin(c, tc.format, false)
+			require.NotNil(t, capture)
+			c.Writer.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			_, err := c.Writer.WriteString(tc.stream)
+			require.NoError(t, err)
+			c.Writer.Flush()
+			capture.Finish(c, 0, "")
+			assert.True(t, writer.Flushed)
+			assert.Equal(t, tc.stream, writer.Body.String())
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			for range 2 {
+				select {
+				case object := <-uploads:
+					if strings.HasSuffix(object.path, "/response.gz") {
+						assert.JSONEq(t, tc.want, readGzip(t, bytes.NewReader(object.body)))
+					} else {
+						require.True(t, strings.HasSuffix(object.path, "/meta.json"))
+						var m metadata
+						require.NoError(t, common.Unmarshal(object.body, &m))
+						assert.True(t, m.IsStream)
+						assert.Equal(t, "application/json", m.ResponseContentType)
+						assert.EqualValues(t, len(tc.stream), m.ResponseBytes)
+						assert.Equal(t, tc.limit > 0, m.ResponseTruncated)
+					}
+				case <-ctx.Done():
+					t.Fatal("response archive upload did not arrive")
+				}
+			}
+			store.captures.Wait()
+		})
+	}
+}
+
 func TestArchiveMultipartRoundTrip(t *testing.T) {
 	endpoint := os.Getenv("TEST_PAYLOAD_S3_ENDPOINT")
 	if endpoint == "" {
