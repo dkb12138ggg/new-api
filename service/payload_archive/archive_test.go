@@ -190,24 +190,32 @@ func TestArchiveMultipartRoundTrip(t *testing.T) {
 	capture := Begin(c, "openai", false)
 	require.NotNil(t, capture)
 	common.CleanupBodyStorage(c)
-	var body bytes.Buffer
+	var expected bytes.Buffer
+	expected.WriteByte('[')
+	var responseBytes int64
 	// Deterministic incompressible SSE data leaves more than one S3 part.
 	rng := rand.NewChaCha8([32]byte{1})
 	data := make([]byte, 24<<10)
-	for range 400 {
+	for index := range 400 {
 		_, _ = rng.Read(data)
-		line := fmt.Appendf(nil, "data: %x\n\n", data)
-		body.Write(line)
+		line := fmt.Appendf(nil, "data: \"%x\"\n\n", data)
+		responseBytes += int64(len(line))
 		_, err := c.Writer.Write(line)
 		require.NoError(t, err)
 		c.Writer.Flush()
+		if index > 0 {
+			expected.WriteByte(',')
+		}
+		_, err = fmt.Fprintf(&expected, `{"data":"%x"}`, data)
+		require.NoError(t, err)
 	}
+	expected.WriteByte(']')
 	capture.Observe(c, true)
 	capture.Finish(c, 0, "")
 	require.NoError(t, store.shutdown(ctx))
 	prefix, err := store.storage.key(c.GetString(common.RequestIdKey), c.GetInt("id"))
 	require.NoError(t, err)
-	for part, want := range map[string]string{"request": request, "response": body.String()} {
+	for part, want := range map[string]string{"request": request, "response": expected.String()} {
 		object, err := store.storage.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &store.storage.bucket, Key: aws.String(prefix + "/" + part + ".gz")})
 		require.NoError(t, err)
 		assert.Equal(t, "gzip", aws.ToString(object.ContentEncoding))
@@ -223,7 +231,8 @@ func TestArchiveMultipartRoundTrip(t *testing.T) {
 	var m metadata
 	require.NoError(t, common.DecodeJson(object.Body, &m))
 	assert.True(t, m.IsStream)
-	assert.EqualValues(t, body.Len(), m.ResponseBytes)
+	assert.EqualValues(t, responseBytes, m.ResponseBytes)
+	assert.Equal(t, "application/json", m.ResponseContentType)
 	assert.False(t, m.ResponseTruncated)
 	assert.Zero(t, store.disk.Load())
 	assert.Zero(t, store.memory.Load())

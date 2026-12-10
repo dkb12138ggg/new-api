@@ -454,7 +454,15 @@ func (c *Capture) run() {
 	if !c.keep {
 		return
 	}
-	if job.response.CloseWrite() != nil || c.writeRequest() != nil || job.request.CloseWrite() != nil {
+	if job.response.CloseWrite() != nil {
+		s.dropped.Add(1)
+		s.reportStats()
+		return
+	}
+	if eventStreamType(job.meta.ResponseContentType) && !job.meta.ResponseSkipped {
+		c.normalizeSSEResponse()
+	}
+	if c.writeRequest() != nil || job.request.CloseWrite() != nil {
 		s.dropped.Add(1)
 		s.reportStats()
 		return
