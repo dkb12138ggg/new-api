@@ -68,6 +68,7 @@ const keyUsageItems = [
     username: 'alice',
     input_tokens: 1200000,
     output_tokens: 350000,
+    cache_read_tokens: 789,
     total_tokens: 1550000,
   },
   {
@@ -79,6 +80,7 @@ const keyUsageItems = [
     username: 'bob',
     input_tokens: 80,
     output_tokens: 20,
+    cache_read_tokens: 0,
     total_tokens: 100,
   },
   {
@@ -90,6 +92,7 @@ const keyUsageItems = [
     username: 'alice',
     input_tokens: 5,
     output_tokens: 3,
+    cache_read_tokens: 0,
     total_tokens: 8,
   },
 ]
@@ -122,9 +125,24 @@ it('switches from Monday-based weeks to calendar months using the keyboard', asy
         url === '/api/status'
           ? { log_max_range_days: 30 }
           : [
-              { date: '2026-11-29', input_tokens: 10, output_tokens: 4 },
-              { date: '2026-11-30', input_tokens: 20, output_tokens: 6 },
-              { date: '2026-12-01', input_tokens: 40, output_tokens: 8 },
+              {
+                date: '2026-11-29',
+                input_tokens: 10,
+                output_tokens: 4,
+                cache_read_tokens: 2,
+              },
+              {
+                date: '2026-11-30',
+                input_tokens: 20,
+                output_tokens: 6,
+                cache_read_tokens: 5,
+              },
+              {
+                date: '2026-12-01',
+                input_tokens: 40,
+                output_tokens: 8,
+                cache_read_tokens: 12,
+              },
             ],
     },
   }))
@@ -133,6 +151,8 @@ it('switches from Monday-based weeks to calendar months using the keyboard', asy
     const table = await screen.findByRole('table', { name: 'Token Usage' })
     expect(within(table).getAllByRole('row')).toHaveLength(3)
     expect(within(table).getByRole('cell', { name: '74' })).toBeTruthy()
+    expect(within(table).getByRole('cell', { name: '17' })).toBeTruthy()
+    expect(screen.getByText('19')).toBeTruthy()
 
     const user = userEvent.setup()
     screen.getByRole('button', { name: 'Weekly', pressed: true }).focus()
@@ -147,13 +167,13 @@ it('switches from Monday-based weeks to calendar months using the keyboard', asy
         .getAllByRole('cell')
         .slice(1)
         .map((cell) => cell.textContent)
-    ).toEqual(['40', '8', '48'])
+    ).toEqual(['40', '8', '12', '48'])
     expect(
       within(previous)
         .getAllByRole('cell')
         .slice(1)
         .map((cell) => cell.textContent)
-    ).toEqual(['30', '10', '40'])
+    ).toEqual(['30', '10', '7', '40'])
     expect(
       request.mock.calls.filter(([url]) => url === '/api/log/token-usage')
     ).toHaveLength(1)
@@ -169,7 +189,14 @@ it('keeps the date picker open for an invalid range and queries the exact dates 
       data:
         url === '/api/status'
           ? { log_max_range_days: 7 }
-          : [{ date: '2024-02-29', input_tokens: 0, output_tokens: 0 }],
+          : [
+              {
+                date: '2024-02-29',
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+              },
+            ],
     },
   }))
   const client = renderTokenUsage()
@@ -216,7 +243,14 @@ it.each([{ log_max_range_days: 365 }, {}])(
         data:
           url === '/api/status'
             ? status
-            : [{ date: '2024-01-01', input_tokens: 0, output_tokens: 0 }],
+            : [
+                {
+                  date: '2024-01-01',
+                  input_tokens: 0,
+                  output_tokens: 0,
+                  cache_read_tokens: 0,
+                },
+              ],
       },
     }))
     const client = renderTokenUsage()
@@ -254,7 +288,14 @@ it('applies the current-month preset through today', async () => {
       data:
         url === '/api/status'
           ? { log_max_range_days: 30 }
-          : [{ date: '2026-12-08', input_tokens: 0, output_tokens: 0 }],
+          : [
+              {
+                date: '2026-12-08',
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+              },
+            ],
     },
   }))
   const client = renderTokenUsage()
@@ -291,7 +332,14 @@ it('retries a failed request and shows the empty state when no tokens were recor
     return {
       data: {
         success: true,
-        data: [{ date: '2026-12-01', input_tokens: 0, output_tokens: 0 }],
+        data: [
+          {
+            date: '2026-12-01',
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+          },
+        ],
       },
     }
   })
@@ -326,6 +374,10 @@ it('switches to the Key view and renders masked, deleted, and system entries', a
 
     const table = screen.getByRole('table')
     expect(within(table).getByText('production')).toBeTruthy()
+    expect(
+      within(table).getByRole('button', { name: 'Cache Read' })
+    ).toBeTruthy()
+    expect(within(table).getByText('789')).toBeTruthy()
     expect(within(table).getByText('Deleted')).toBeTruthy()
     expect(within(table).getByText('No Key / System')).toBeTruthy()
     expect(within(table).queryByText('sk-abcdefghijkwxyz')).toBeNull()
@@ -398,7 +450,14 @@ it('drills into one Key trend and clears the selected Key filter', async () => {
     return {
       data: {
         success: true,
-        data: [{ date: '2026-12-10', input_tokens: 12, output_tokens: 3 }],
+        data: [
+          {
+            date: '2026-12-10',
+            input_tokens: 12,
+            output_tokens: 3,
+            cache_read_tokens: 9,
+          },
+        ],
       },
     }
   })

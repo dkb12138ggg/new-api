@@ -32,9 +32,10 @@ func GetAllTokenUsage(c *gin.Context) {
 	}
 
 	type dailyUsage struct {
-		Date         string `json:"date"`
-		InputTokens  int64  `json:"input_tokens"`
-		OutputTokens int64  `json:"output_tokens"`
+		Date            string `json:"date"`
+		InputTokens     int64  `json:"input_tokens"`
+		OutputTokens    int64  `json:"output_tokens"`
+		CacheReadTokens int64  `json:"cache_read_tokens"`
 	}
 	result := make([]dailyUsage, rangeInfo.Days)
 	for i := range rangeInfo.Days {
@@ -58,6 +59,7 @@ func GetAllTokenUsage(c *gin.Context) {
 			bucket := &result[offset+row.DayIndex]
 			bucket.InputTokens = row.InputTokens
 			bucket.OutputTokens = row.OutputTokens
+			bucket.CacheReadTokens = row.CacheReadTokens
 		}
 	}
 	common.ApiSuccess(c, result)

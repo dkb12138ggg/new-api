@@ -692,9 +692,10 @@ type Stat struct {
 }
 
 type TokenUsageBucket struct {
-	DayIndex     int
-	InputTokens  int64
-	OutputTokens int64
+	DayIndex        int
+	InputTokens     int64
+	OutputTokens    int64
+	CacheReadTokens int64
 }
 
 type TokenUsageByKeyFilter struct {
@@ -711,15 +712,31 @@ type TokenUsageByKeyFilter struct {
 }
 
 type TokenUsageByKey struct {
-	TokenID      int    `json:"token_id"`
-	TokenName    string `json:"token_name"`
-	KeyMasked    string `json:"key_masked"`
-	Deleted      bool   `json:"deleted"`
-	UserID       int    `json:"user_id"`
-	Username     string `json:"username"`
-	InputTokens  int64  `json:"input_tokens"`
-	OutputTokens int64  `json:"output_tokens"`
-	TotalTokens  int64  `json:"total_tokens"`
+	TokenID         int    `json:"token_id"`
+	TokenName       string `json:"token_name"`
+	KeyMasked       string `json:"key_masked"`
+	Deleted         bool   `json:"deleted"`
+	UserID          int    `json:"user_id"`
+	Username        string `json:"username"`
+	InputTokens     int64  `json:"input_tokens"`
+	OutputTokens    int64  `json:"output_tokens"`
+	CacheReadTokens int64  `json:"cache_read_tokens"`
+	TotalTokens     int64  `json:"total_tokens"`
+}
+
+func cacheReadTokenSum() string {
+	var value string
+	switch {
+	case common.UsingLogDatabase(common.DatabaseTypeClickHouse):
+		value = `greatest(JSONExtractInt(other, 'cache_tokens'), 0)`
+	case common.UsingLogDatabase(common.DatabaseTypePostgreSQL):
+		value = `CASE WHEN other LIKE '%"cache_tokens"%' THEN GREATEST((other::json ->> 'cache_tokens')::bigint, 0) END`
+	case common.UsingLogDatabase(common.DatabaseTypeMySQL):
+		value = `CASE WHEN JSON_VALID(other) THEN GREATEST(CAST(JSON_EXTRACT(other, '$.cache_tokens') AS SIGNED), 0) END`
+	default:
+		value = `CASE WHEN json_valid(other) THEN MAX(CAST(json_extract(other, '$.cache_tokens') AS INTEGER), 0) END`
+	}
+	return "COALESCE(SUM(" + value + "), 0)"
 }
 
 // GetTokenUsageByDay aggregates consumption logs by local day using Unix boundaries.
@@ -748,7 +765,7 @@ func GetTokenUsageByDay(ctx context.Context, dayStarts []int64, end int64, token
 		query = query.Where("token_id = ?", *tokenID)
 	}
 	err := query.
-		Select(bucket.String()+" AS day_index, COALESCE(SUM(prompt_tokens), 0) AS input_tokens, COALESCE(SUM(completion_tokens), 0) AS output_tokens", args...).
+		Select(bucket.String()+" AS day_index, COALESCE(SUM(prompt_tokens), 0) AS input_tokens, COALESCE(SUM(completion_tokens), 0) AS output_tokens, "+cacheReadTokenSum()+" AS cache_read_tokens", args...).
 		Group("day_index").Scan(&rows).Error
 	if err != nil {
 		common.SysError(common.LogText("failed to query log stat: %s", err.Error()))
@@ -763,9 +780,6 @@ func GetTokenUsageByKey(ctx context.Context, filter TokenUsageByKeyFilter) ([]To
 	}
 	if filter.Offset < 0 {
 		filter.Offset = 0
-	}
-	if filter.SortBy != "input_tokens" && filter.SortBy != "output_tokens" {
-		filter.SortBy = "total_tokens"
 	}
 	if filter.SortOrder != "asc" {
 		filter.SortOrder = "desc"
@@ -825,14 +839,20 @@ func GetTokenUsageByKey(ctx context.Context, filter TokenUsageByKeyFilter) ([]To
 	}
 
 	sortExpressions := map[string]string{
-		"total_tokens":  "(COALESCE(SUM(logs.prompt_tokens), 0) + COALESCE(SUM(logs.completion_tokens), 0))",
-		"input_tokens":  "COALESCE(SUM(logs.prompt_tokens), 0)",
-		"output_tokens": "COALESCE(SUM(logs.completion_tokens), 0)",
+		"total_tokens":      "(COALESCE(SUM(logs.prompt_tokens), 0) + COALESCE(SUM(logs.completion_tokens), 0))",
+		"input_tokens":      "COALESCE(SUM(logs.prompt_tokens), 0)",
+		"output_tokens":     "COALESCE(SUM(logs.completion_tokens), 0)",
+		"cache_read_tokens": cacheReadTokenSum(),
+	}
+	if _, ok := sortExpressions[filter.SortBy]; !ok {
+		filter.SortBy = "total_tokens"
 	}
 	order := sortExpressions[filter.SortBy] + " " + strings.ToUpper(filter.SortOrder) + ", logs.token_id ASC"
 	rows := make([]TokenUsageByKey, 0)
 	err := baseQuery.
-		Select("logs.token_id AS token_id, MAX(logs.user_id) AS user_id, MAX(logs.username) AS username, MAX(logs.token_name) AS token_name, COALESCE(SUM(logs.prompt_tokens), 0) AS input_tokens, COALESCE(SUM(logs.completion_tokens), 0) AS output_tokens, " + sortExpressions["total_tokens"] + " AS total_tokens").
+		Select("logs.token_id AS token_id, MAX(logs.user_id) AS user_id, MAX(logs.username) AS username, MAX(logs.token_name) AS token_name, " +
+			sortExpressions["input_tokens"] + " AS input_tokens, " + sortExpressions["output_tokens"] + " AS output_tokens, " +
+			sortExpressions["cache_read_tokens"] + " AS cache_read_tokens, " + sortExpressions["total_tokens"] + " AS total_tokens").
 		Group("logs.token_id").Order(order).Limit(filter.Limit).Offset(filter.Offset).Scan(&rows).Error
 	if err != nil {
 		common.SysError(common.LogText("failed to query token usage by key: %s", err.Error()))

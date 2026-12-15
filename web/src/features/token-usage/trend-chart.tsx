@@ -26,7 +26,7 @@ import { useChartTheme } from '@/lib/use-chart-theme'
 import { VCHART_OPTION } from '@/lib/vchart'
 
 interface TrendChartProps {
-  periods: { start: string; input: number; output: number }[]
+  periods: { start: string; input: number; output: number; cacheRead: number }[]
   weekly: boolean
 }
 
@@ -35,6 +35,7 @@ export default function TrendChart(props: TrendChartProps) {
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const input = t('Input Tokens')
   const output = t('Output Tokens')
+  const cacheRead = t('Cache Read')
   const { resolvedTheme, themeReady } = useChartTheme()
   const spec = useMemo(() => {
     const formatter = new Intl.DateTimeFormat(locale, {
@@ -48,20 +49,21 @@ export default function TrendChart(props: TrendChartProps) {
       return [
         { label, series: input, tokens: period.input },
         { label, series: output, tokens: period.output },
+        { label, series: cacheRead, tokens: period.cacheRead },
       ]
     })
     return {
       type: 'bar' as const,
       data: [{ values }],
-      xField: 'label',
+      xField: ['label', 'series'],
       yField: 'tokens',
       seriesField: 'series',
-      stack: true,
+      stack: false,
       animation: false,
       color: {
         type: 'ordinal',
-        domain: [input, output],
-        range: ['#527ee0', '#18a68c'],
+        domain: [input, output, cacheRead],
+        range: ['#527ee0', '#18a68c', '#e79932'],
       },
       legends: { visible: true, orient: 'top', position: 'start' },
       axes: [
@@ -92,7 +94,15 @@ export default function TrendChart(props: TrendChartProps) {
       theme: resolvedTheme === 'dark' ? 'dark' : 'light',
       background: 'transparent',
     }
-  }, [input, output, locale, props.periods, props.weekly, resolvedTheme])
+  }, [
+    input,
+    output,
+    cacheRead,
+    locale,
+    props.periods,
+    props.weekly,
+    resolvedTheme,
+  ])
 
   return (
     <div aria-hidden='true' className='h-64 sm:h-80'>

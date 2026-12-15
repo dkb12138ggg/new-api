@@ -178,8 +178,8 @@ func verifyTokenUsageByKey(t *testing.T, mainDB *gorm.DB) {
 
 	now := time.Now().Unix()
 	logs := []model.Log{
-		{UserId: 21, Username: "usage-alice", TokenId: 101, TokenName: "shared snapshot", CreatedAt: now, Type: model.LogTypeConsume, PromptTokens: 10, CompletionTokens: 5, RequestId: "token-use-101-a"},
-		{UserId: 21, Username: "usage-alice", TokenId: 101, TokenName: "older snapshot", CreatedAt: now - 30, Type: model.LogTypeConsume, PromptTokens: 5, RequestId: "token-use-101-b"},
+		{UserId: 21, Username: "usage-alice", TokenId: 101, TokenName: "shared snapshot", CreatedAt: now, Type: model.LogTypeConsume, PromptTokens: 10, CompletionTokens: 5, RequestId: "token-use-101-a", Other: `{"cache_tokens":7,"cache_creation_tokens":2}`},
+		{UserId: 21, Username: "usage-alice", TokenId: 101, TokenName: "older snapshot", CreatedAt: now, Type: model.LogTypeConsume, PromptTokens: 5, RequestId: "token-use-101-b", Other: `{"cache_tokens":4}`},
 		{UserId: 22, Username: "usage-bob", TokenId: 102, TokenName: "shared snapshot", CreatedAt: now, Type: model.LogTypeConsume, PromptTokens: 30, CompletionTokens: 4, RequestId: "token-use-102"},
 		{UserId: 21, Username: "usage-alice", TokenId: 103, TokenName: "Deleted snapshot", CreatedAt: now, Type: model.LogTypeConsume, PromptTokens: 4, CompletionTokens: 6, RequestId: "token-use-103"},
 		{UserId: 22, Username: "usage-bob", TokenId: 0, TokenName: "", CreatedAt: now, Type: model.LogTypeConsume, PromptTokens: 1, CompletionTokens: 2, RequestId: "token-use-0"},
@@ -198,6 +198,13 @@ func verifyTokenUsageByKey(t *testing.T, mainDB *gorm.DB) {
 	require.Len(t, items, 2)
 	assert.EqualValues(t, 0, items[0].(map[string]any)["token_id"])
 	assert.EqualValues(t, 103, items[1].(map[string]any)["token_id"])
+	assert.EqualValues(t, 0, items[1].(map[string]any)["cache_read_tokens"])
+	response = callLogHandler(t, GetTokenUsageByKey, 3, common.RoleAdminUser, baseQuery+"&sort_by=cache_read_tokens&page_size=1")[0]
+	require.Equal(t, true, response["success"], response)
+	first := response["data"].(map[string]any)["items"].([]any)[0].(map[string]any)
+	assert.EqualValues(t, 101, first["token_id"])
+	assert.EqualValues(t, 11, first["cache_read_tokens"])
+	assert.EqualValues(t, 20, first["total_tokens"])
 	assert.Equal(t, false, callLogHandler(t, GetTokenUsageByKey, 3, common.RoleAdminUser, baseQuery+"&p=-1")[0]["success"])
 	assert.Equal(t, false, callLogHandler(t, GetTokenUsageByKey, 3, common.RoleAdminUser, baseQuery+"&page_size=-1")[0]["success"])
 
@@ -248,6 +255,7 @@ func verifyTokenUsageByKey(t *testing.T, mainDB *gorm.DB) {
 	require.Len(t, daily, 1)
 	assert.Equal(t, float64(15), daily[0].(map[string]any)["input_tokens"])
 	assert.Equal(t, float64(5), daily[0].(map[string]any)["output_tokens"])
+	assert.EqualValues(t, 11, daily[0].(map[string]any)["cache_read_tokens"])
 	assert.Equal(t, false, callLogHandler(t, GetAllTokenUsage, 3, common.RoleAdminUser, baseQuery+"&token_id=-1")[0]["success"])
 }
 
@@ -280,10 +288,10 @@ func verifyAllTokenUsage(t *testing.T) {
 		require.Equal(t, true, response["success"], response)
 		rows := response["data"].([]any)
 		require.Len(t, rows, days)
-		assert.Equal(t, map[string]any{"date": today.Format(time.DateOnly), "input_tokens": float64(3_200_000_900), "output_tokens": float64(21)}, rows[days-1])
+		assert.Equal(t, map[string]any{"date": today.Format(time.DateOnly), "input_tokens": float64(3_200_000_900), "output_tokens": float64(21), "cache_read_tokens": float64(0)}, rows[days-1])
 		if days == 4 {
-			assert.Equal(t, map[string]any{"date": today.AddDate(0, 0, -1).Format(time.DateOnly), "input_tokens": float64(11), "output_tokens": float64(3)}, rows[2])
-			assert.Equal(t, map[string]any{"date": today.AddDate(0, 0, -3).Format(time.DateOnly), "input_tokens": float64(0), "output_tokens": float64(0)}, rows[0])
+			assert.Equal(t, map[string]any{"date": today.AddDate(0, 0, -1).Format(time.DateOnly), "input_tokens": float64(11), "output_tokens": float64(3), "cache_read_tokens": float64(0)}, rows[2])
+			assert.Equal(t, map[string]any{"date": today.AddDate(0, 0, -3).Format(time.DateOnly), "input_tokens": float64(0), "output_tokens": float64(0), "cache_read_tokens": float64(0)}, rows[0])
 		}
 	}
 
@@ -293,8 +301,8 @@ func verifyAllTokenUsage(t *testing.T) {
 	response := callLogHandler(t, GetAllTokenUsage, 10, common.RoleAdminUser, query)[0]
 	require.Equal(t, true, response["success"], response)
 	assert.Equal(t, []any{
-		map[string]any{"date": startDate, "input_tokens": float64(0), "output_tokens": float64(0)},
-		map[string]any{"date": endDate, "input_tokens": float64(11), "output_tokens": float64(3)},
+		map[string]any{"date": startDate, "input_tokens": float64(0), "output_tokens": float64(0), "cache_read_tokens": float64(0)},
+		map[string]any{"date": endDate, "input_tokens": float64(11), "output_tokens": float64(3), "cache_read_tokens": float64(0)},
 	}, response["data"])
 
 	for _, tc := range []struct {
@@ -311,11 +319,11 @@ func verifyAllTokenUsage(t *testing.T) {
 		require.Equal(t, true, response["success"], response)
 		rows := response["data"].([]any)
 		require.Len(t, rows, tc.startDaysAgo+1)
-		assert.Equal(t, map[string]any{"date": today.AddDate(0, 0, -365).Format(time.DateOnly), "input_tokens": float64(53), "output_tokens": float64(17)}, rows[tc.startDaysAgo-365])
+		assert.Equal(t, map[string]any{"date": today.AddDate(0, 0, -365).Format(time.DateOnly), "input_tokens": float64(53), "output_tokens": float64(17), "cache_read_tokens": float64(0)}, rows[tc.startDaysAgo-365])
 		if tc.startDaysAgo > 365 {
-			assert.Equal(t, map[string]any{"date": startDate, "input_tokens": float64(71), "output_tokens": float64(19)}, rows[0])
+			assert.Equal(t, map[string]any{"date": startDate, "input_tokens": float64(71), "output_tokens": float64(19), "cache_read_tokens": float64(0)}, rows[0])
 		}
-		assert.Equal(t, map[string]any{"date": endDate, "input_tokens": float64(3_200_000_900), "output_tokens": float64(21)}, rows[len(rows)-1])
+		assert.Equal(t, map[string]any{"date": endDate, "input_tokens": float64(3_200_000_900), "output_tokens": float64(21), "cache_read_tokens": float64(0)}, rows[len(rows)-1])
 	}
 }
 

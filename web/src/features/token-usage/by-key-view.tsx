@@ -49,6 +49,7 @@ const tokenUsageByKeySchema = z.object({
   username: z.string(),
   input_tokens: z.int(),
   output_tokens: z.int(),
+  cache_read_tokens: z.int().nonnegative(),
   total_tokens: z.int(),
 })
 const tokenUsageByKeyPageSchema = z.object({
@@ -84,7 +85,9 @@ export function TokenUsageByKeyView(props: TokenUsageByKeyViewProps) {
   })
   const sort = sorting[0] ?? { id: 'total_tokens', desc: true }
   const sortBy =
-    sort.id === 'input_tokens' || sort.id === 'output_tokens'
+    sort.id === 'input_tokens' ||
+    sort.id === 'output_tokens' ||
+    sort.id === 'cache_read_tokens'
       ? sort.id
       : 'total_tokens'
   const usage = useQuery({
@@ -203,6 +206,18 @@ export function TokenUsageByKeyView(props: TokenUsageByKeyViewProps) {
         size: 150,
       },
       {
+        accessorKey: 'cache_read_tokens',
+        header: ({ column }) => (
+          <DataTableColumnHeader
+            column={column}
+            title={t('Cache Read')}
+            className='justify-end'
+          />
+        ),
+        cell: ({ row }) => formatNumber(row.original.cache_read_tokens, locale),
+        size: 150,
+      },
+      {
         accessorKey: 'total_tokens',
         header: ({ column }) => (
           <DataTableColumnHeader
@@ -292,6 +307,7 @@ export function TokenUsageByKeyView(props: TokenUsageByKeyViewProps) {
       getColumnClassName={(columnId) =>
         columnId === 'input_tokens' ||
         columnId === 'output_tokens' ||
+        columnId === 'cache_read_tokens' ||
         columnId === 'total_tokens'
           ? 'text-right tabular-nums'
           : undefined

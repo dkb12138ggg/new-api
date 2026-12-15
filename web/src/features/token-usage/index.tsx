@@ -17,7 +17,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
-import { ArrowDownToLine, ArrowUpFromLine, BarChart3 } from 'lucide-react'
+import {
+  ArrowDownToLine,
+  ArrowUpFromLine,
+  BarChart3,
+  Database,
+} from 'lucide-react'
 import { lazy, Suspense, useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { z } from 'zod'
@@ -51,13 +56,20 @@ const dailyUsageSchema = z
       date: z.iso.date(),
       input_tokens: z.int(),
       output_tokens: z.int(),
+      cache_read_tokens: z.int().nonnegative(),
     })
   )
   .min(1)
 const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone
 
 type DailyUsage = z.infer<typeof dailyUsageSchema>[number]
-type UsagePeriod = { start: string; end: string; input: number; output: number }
+type UsagePeriod = {
+  start: string
+  end: string
+  input: number
+  output: number
+  cacheRead: number
+}
 
 function groupUsage(data: DailyUsage[], weekly: boolean): UsagePeriod[] {
   const periods: UsagePeriod[] = []
@@ -71,12 +83,14 @@ function groupUsage(data: DailyUsage[], weekly: boolean): UsagePeriod[] {
       previous.end = day.date
       previous.input += day.input_tokens
       previous.output += day.output_tokens
+      previous.cacheRead += day.cache_read_tokens
     } else {
       periods.push({
         start: day.date,
         end: day.date,
         input: day.input_tokens,
         output: day.output_tokens,
+        cacheRead: day.cache_read_tokens,
       })
     }
   }
@@ -138,6 +152,7 @@ export function TokenUsage() {
   )
   const input = periods.reduce((sum, period) => sum + period.input, 0)
   const output = periods.reduce((sum, period) => sum + period.output, 0)
+  const cacheRead = periods.reduce((sum, period) => sum + period.cacheRead, 0)
   const dateFormat = new Intl.DateTimeFormat(locale, {
     dateStyle: 'medium',
     timeZone: 'UTC',
@@ -150,6 +165,7 @@ export function TokenUsage() {
     { title: t('Total Tokens'), value: input + output, icon: BarChart3 },
     { title: t('Input Tokens'), value: input, icon: ArrowDownToLine },
     { title: t('Output Tokens'), value: output, icon: ArrowUpFromLine },
+    { title: t('Cache Read'), value: cacheRead, icon: Database },
   ]
 
   return (
@@ -257,7 +273,7 @@ export function TokenUsage() {
             )}
             {!usage.isError && firstPeriod && lastPeriod && (
               <div className='space-y-4'>
-                <div className='bg-card grid divide-y rounded-xl border sm:grid-cols-3 sm:divide-x sm:divide-y-0'>
+                <div className='bg-card grid divide-y rounded-xl border md:grid-cols-4 md:divide-x md:divide-y-0'>
                   {metrics.map((metric) => (
                     <div key={metric.title} className='min-w-0 p-3 sm:p-4'>
                       <StatCard
@@ -273,7 +289,7 @@ export function TokenUsage() {
                     </div>
                   ))}
                 </div>
-                {input + output === 0 ? (
+                {input + output === 0 && cacheRead === 0 ? (
                   <EmptyState bordered title={t('No token usage recorded')} />
                 ) : (
                   <>
@@ -327,6 +343,14 @@ export function TokenUsage() {
                           className: 'text-right',
                           cellClassName: 'text-right tabular-nums',
                           cell: (period) => formatNumber(period.output, locale),
+                        },
+                        {
+                          id: 'cacheRead',
+                          header: t('Cache Read'),
+                          className: 'text-right',
+                          cellClassName: 'text-right tabular-nums',
+                          cell: (period) =>
+                            formatNumber(period.cacheRead, locale),
                         },
                         {
                           id: 'total',
