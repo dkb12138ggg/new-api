@@ -135,10 +135,18 @@ describe('Lobe icons', () => {
       expect.arrayContaining([
         'OpenAI',
         'Claude.Color',
+        'Jishu',
         'SGLang',
         'Sub2API',
         'Wan',
       ])
     )
+  })
+
+  it('renders the Jishu logo at the requested size', () => {
+    const { container } = render(getLobeIcon('Jishu', 24))
+
+    expect(container.querySelector('img')).toHaveAttribute('width', '24')
+    expect(container.querySelector('img')).toHaveAttribute('height', '24')
   })
 })

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 504 654" fill="none">
+  <defs>
+    <linearGradient id="jishu-gradient" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#7194FF" />
+      <stop offset="1" stop-color="#2865DA" />
+    </linearGradient>
+    <linearGradient id="jishu-block-gradient" x1="324" y1="474" x2="504" y2="654" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#2865DA" />
+      <stop offset="1" stop-color="#1558CE" />
+    </linearGradient>
+  </defs>
+  <path fill="#0754D9" d="M0 0h504v180H0z" />
+  <path fill="url(#jishu-block-gradient)" d="M324 474h180v180H324z" />
+  <path fill="url(#jishu-gradient)" d="M0 0c205 0 372 146 372 327S205 654 0 654V474c106 0 192-66 192-147S106 180 0 180V0Z" />
+</svg>
