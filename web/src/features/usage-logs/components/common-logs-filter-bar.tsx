@@ -19,8 +19,8 @@ For commercial licensing, please contact support@quantumnous.com
 import { useQueryClient, useIsFetching, useQuery } from '@tanstack/react-query'
 import { useNavigate, getRouteApi } from '@tanstack/react-router'
 import type { Table } from '@tanstack/react-table'
-import { Eye, EyeOff } from 'lucide-react'
-import { useState, useCallback, useMemo } from 'react'
+import { Eye, EyeOff, X } from 'lucide-react'
+import { useState, useCallback, useMemo, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Badge } from '@/components/ui/badge'
@@ -42,8 +42,10 @@ import {
 import { getGroups } from '@/features/users/api'
 import { useMediaQuery } from '@/hooks'
 import { getUserGroups } from '@/lib/api'
+import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
+import { resolveLogKey } from '../api'
 import { LOG_TYPE_ALL_VALUE, LOG_TYPE_FILTERS } from '../constants'
 import { buildSearchParams } from '../lib/filter'
 import { getDefaultTimeRange } from '../lib/utils'
@@ -68,6 +70,7 @@ const logTypeValueSet = new Set<string>(
 type CommonLogDraft = {
   sourceKey: string
   filters: CommonLogFilters
+  apiKey?: string
   logType: LogTypeValue
 }
 
@@ -90,6 +93,7 @@ function buildSearchSourceKey(values: {
   channel?: unknown
   model?: unknown
   token?: unknown
+  tokenId?: unknown
   group?: unknown
   username?: unknown
   requestId?: unknown
@@ -102,6 +106,7 @@ function buildSearchSourceKey(values: {
     values.channel,
     values.model,
     values.token,
+    values.tokenId,
     values.group,
     values.username,
     values.requestId,
@@ -148,18 +153,6 @@ export function CommonLogsFilterBar<TData>(
 
   const searchState = useMemo<CommonLogDraft>(() => {
     const { start, end } = getDefaultTimeRange()
-    const sourceValues = {
-      startTime: searchParams.startTime,
-      endTime: searchParams.endTime,
-      channel: searchParams.channel,
-      model: searchParams.model,
-      token: searchParams.token,
-      group: searchParams.group,
-      username: searchParams.username,
-      requestId: searchParams.requestId,
-      upstreamRequestId: searchParams.upstreamRequestId,
-      type: searchParams.type,
-    }
     const filters: CommonLogFilters = {
       startTime: searchParams.startTime
         ? new Date(searchParams.startTime)
@@ -168,33 +161,27 @@ export function CommonLogsFilterBar<TData>(
       channel: searchParams.channel || undefined,
       model: searchParams.model || undefined,
       token: searchParams.token || undefined,
+      tokenId: searchParams.tokenId,
       group: searchParams.group || undefined,
       username: searchParams.username || undefined,
       requestId: searchParams.requestId || undefined,
       upstreamRequestId: searchParams.upstreamRequestId || undefined,
     }
     return {
-      sourceKey: buildSearchSourceKey(sourceValues),
+      sourceKey: buildSearchSourceKey(searchParams),
       filters,
       logType: getLogTypeValue(searchParams.type),
     }
-  }, [
-    searchParams.startTime,
-    searchParams.endTime,
-    searchParams.channel,
-    searchParams.model,
-    searchParams.token,
-    searchParams.group,
-    searchParams.username,
-    searchParams.requestId,
-    searchParams.upstreamRequestId,
-    searchParams.type,
-  ])
+  }, [searchParams])
   const [draft, setDraft] = useState<CommonLogDraft>(() => searchState)
   const activeDraft =
     draft.sourceKey === searchState.sourceKey ? draft : searchState
   const filters = activeDraft.filters
   const logType = activeDraft.logType
+  const apiKey = activeDraft.apiKey?.trim()
+  const lookup = useRef<AbortController | null>(null)
+  const [resolving, setResolving] = useState(false)
+  useEffect(() => () => lookup.current?.abort(), [activeDraft, isAdmin])
 
   const handleChange = useCallback(
     (field: keyof CommonLogFilters, value: Date | string | undefined) => {
@@ -202,9 +189,8 @@ export function CommonLogsFilterBar<TData>(
         const base =
           current.sourceKey === searchState.sourceKey ? current : searchState
         return {
-          sourceKey: searchState.sourceKey,
+          ...base,
           filters: { ...base.filters, [field]: value },
-          logType: base.logType,
         }
       })
     },
@@ -212,8 +198,31 @@ export function CommonLogsFilterBar<TData>(
   )
 
   const handleApply = useCallback(
-    (nextFilters: CommonLogFilters = filters) => {
-      const filterParams = buildSearchParams(nextFilters, 'common')
+    async (nextFilters: CommonLogFilters = filters) => {
+      if (lookup.current) return false
+      let tokenId = nextFilters.tokenId
+      if (apiKey) {
+        const controller = new AbortController()
+        lookup.current = controller
+        setResolving(true)
+        try {
+          tokenId = await resolveLogKey(apiKey, isAdmin, controller.signal)
+          if (controller.signal.aborted) return false
+        } catch (error) {
+          handleServerError(error, t('Failed to query logs'))
+          return false
+        } finally {
+          lookup.current = null
+          setResolving(false)
+        }
+      }
+      const applied = { ...nextFilters, tokenId }
+      const filterParams = buildSearchParams(applied, 'common')
+      setDraft({
+        sourceKey: buildSearchSourceKey({ ...filterParams, type: [logType] }),
+        filters: applied,
+        logType,
+      })
       navigate({
         to: '/usage-logs/$section',
         params: { section: 'common' },
@@ -225,8 +234,9 @@ export function CommonLogsFilterBar<TData>(
       })
       queryClient.invalidateQueries({ queryKey: ['logs'] })
       queryClient.invalidateQueries({ queryKey: ['usage-logs-stats'] })
+      return true
     },
-    [filters, logType, navigate, queryClient]
+    [apiKey, filters, isAdmin, logType, navigate, queryClient, t]
   )
 
   const handleReset = useCallback(() => {
@@ -264,6 +274,8 @@ export function CommonLogsFilterBar<TData>(
 
   const hasExpandedFilters =
     !!filters.token ||
+    !!apiKey ||
+    !!filters.tokenId ||
     !!filters.username ||
     !!filters.channel ||
     !!filters.requestId ||
@@ -275,6 +287,7 @@ export function CommonLogsFilterBar<TData>(
 
   const expandedFilterCount = [
     filters.token,
+    apiKey || filters.tokenId,
     isAdmin ? filters.username : undefined,
     isAdmin ? filters.channel : undefined,
     filters.requestId,
@@ -325,11 +338,12 @@ export function CommonLogsFilterBar<TData>(
         start={filters.startTime}
         end={filters.endTime}
         onChange={({ start, end }) => {
+          if (isMobile) {
+            void handleApply({ ...filters, startTime: start, endTime: end })
+            return
+          }
           handleChange('startTime', start)
           handleChange('endTime', end)
-          if (isMobile) {
-            handleApply({ ...filters, startTime: start, endTime: end })
-          }
         }}
       />
     </LogsFilterField>
@@ -374,8 +388,7 @@ export function CommonLogsFilterBar<TData>(
                 ? current
                 : searchState
             return {
-              sourceKey: searchState.sourceKey,
-              filters: base.filters,
+              ...base,
               logType: nextLogType,
             }
           })
@@ -443,6 +456,33 @@ export function CommonLogsFilterBar<TData>(
           onChange={(e) => handleChange('token', e.target.value)}
           onKeyDown={handleKeyDown}
         />
+      </LogsFilterField>
+      <LogsFilterField>
+        {filters.tokenId ? (
+          <Button
+            type='button'
+            variant='outline'
+            className='w-full justify-between'
+            aria-label={t('Clear key filter')}
+            onClick={() => handleChange('tokenId', undefined)}
+          >
+            <span className='truncate'>
+              {t('Token ID')} {sensitiveVisible ? filters.tokenId : '••••'}
+            </span>
+            <X aria-hidden='true' />
+          </Button>
+        ) : (
+          <LogsFilterInput
+            type='password'
+            aria-label={t('API Key')}
+            placeholder={t('Filter by API key...')}
+            value={activeDraft.apiKey ?? ''}
+            onChange={(e) =>
+              setDraft({ ...activeDraft, apiKey: e.target.value })
+            }
+            onKeyDown={handleKeyDown}
+          />
+        )}
       </LogsFilterField>
       {isAdmin && (
         <LogsFilterField>
@@ -517,7 +557,7 @@ export function CommonLogsFilterBar<TData>(
       advancedFilterCount={expandedFilterCount}
       hasActiveFilters={hasAdditionalFilters}
       onSearch={() => handleApply()}
-      searchLoading={fetchingLogs > 0}
+      searchLoading={resolving || fetchingLogs > 0}
       onReset={handleReset}
     />
   )

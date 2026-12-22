@@ -35,6 +35,7 @@ import {
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import i18next from 'i18next'
+import { toast } from 'sonner'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import zhTW from '@/i18n/locales/zh-TW.json'
@@ -168,6 +169,35 @@ it('applies mobile drawer filters only when Search is pressed', async () => {
       screen.queryByRole('dialog', { name: 'Filter' })
     ).not.toBeInTheDocument()
   )
+})
+
+it('keeps the mobile drawer open for an unknown key and applies a corrected key', async () => {
+  const router = await renderMobileFilter()
+  const user = userEvent.setup()
+  const error = vi.spyOn(toast, 'error')
+  vi.spyOn(api, 'post')
+    .mockResolvedValueOnce({
+      data: { success: false, message: 'No keys found' },
+    })
+    .mockResolvedValueOnce({ data: { success: true, data: { token_id: 7 } } })
+  await user.click(screen.getByRole('button', { name: 'Filter' }))
+  const drawer = await screen.findByRole('dialog', { name: 'Filter' })
+  const input = within(drawer).getByLabelText('API Key')
+  const search = within(drawer).getByRole('button', { name: 'Search' })
+  await user.type(input, 'sk-unknown')
+  await user.click(search)
+  await waitFor(() => expect(error).toHaveBeenCalledWith('No keys found'))
+  expect(drawer).toBeVisible()
+  expect(router.state.location.search).toMatchObject({ page: 3 })
+  await user.clear(input)
+  await user.type(input, 'sk-corrected')
+  await user.click(search)
+  await waitFor(() => expect(drawer).not.toBeInTheDocument())
+  expect(router.state.location.search).toMatchObject({
+    page: 1,
+    tokenId: 7,
+    group: 'default',
+  })
 })
 
 it('keeps all quick actions visible without opening a menu', async () => {

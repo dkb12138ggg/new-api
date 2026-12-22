@@ -56,7 +56,7 @@ interface LogsFilterToolbarProps<TData> {
   advancedFilterCount?: number
   searchLoading?: boolean
   onReset: () => void
-  onSearch: () => void
+  onSearch: () => void | Promise<boolean>
   className?: string
 }
 
@@ -106,9 +106,8 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
     setMobileFiltersOpen(false)
   }
 
-  const handleMobileSearch = () => {
-    props.onSearch()
-    setMobileFiltersOpen(false)
+  const handleMobileSearch = async () => {
+    if ((await props.onSearch()) !== false) setMobileFiltersOpen(false)
   }
 
   const advancedToggle = hasAdvancedFilters ? (

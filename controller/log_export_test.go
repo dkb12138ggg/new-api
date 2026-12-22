@@ -152,7 +152,73 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 				verifyAllTokenUsage(t)
 				verifyTokenUsageByKey(t, mainDB)
 			})
+			t.Run("key_filter", func(t *testing.T) {
+				verifyLogKeyFilter(t, mainDB)
+			})
 		})
+	}
+}
+
+func verifyLogKeyFilter(t *testing.T, mainDB *gorm.DB) {
+	t.Helper()
+	key := model.Token{Id: 201, UserId: 31, Name: "renamed", Key: "TestLogFilterKey"}
+	require.NoError(t, mainDB.Create(&key).Error)
+	require.NoError(t, mainDB.Delete(&key).Error)
+	for _, tc := range []struct {
+		handler gin.HandlerFunc
+		userID  int
+		input   string
+		found   bool
+	}{
+		{ResolveUserLogKey, 31, " sk-" + key.Key + " ", true},
+		{ResolveLogKey, 32, key.Key, true},
+		{ResolveUserLogKey, 32, key.Key, false},
+		{ResolveUserLogKey, 31, strings.ToLower(key.Key), false},
+		{ResolveUserLogKey, 31, "%FilterKey", false},
+		{ResolveUserLogKey, 31, "sk-", false},
+	} {
+		body, err := common.Marshal(gin.H{"key": tc.input})
+		require.NoError(t, err)
+		response := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(response)
+		ctx.Set("id", tc.userID)
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/api/log/resolve-key", strings.NewReader(string(body)))
+		tc.handler(ctx)
+		var result map[string]any
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+		assert.Equal(t, tc.found, result["success"], tc.input)
+		if tc.found {
+			assert.Equal(t, map[string]any{"token_id": float64(201)}, result["data"])
+		} else {
+			assert.Equal(t, "No keys found", result["message"])
+		}
+		assert.NotContains(t, response.Body.String(), key.Key)
+	}
+
+	now := time.Now().Unix()
+	logs := []model.Log{
+		{UserId: 31, TokenId: 201, TokenName: "shared", Type: model.LogTypeConsume, CreatedAt: now, RequestId: "match", Quota: 5, PromptTokens: 7, CompletionTokens: 3},
+		{UserId: 31, TokenId: 201, TokenName: "old", Type: model.LogTypeConsume, CreatedAt: now - 600, RequestId: "older", Quota: 6},
+		{UserId: 31, TokenId: 202, TokenName: "shared", Type: model.LogTypeConsume, CreatedAt: now, RequestId: "other", Quota: 20, PromptTokens: 40},
+	}
+	for i := range logs {
+		require.NoError(t, model.LOG_DB.Create(&logs[i]).Error)
+	}
+	const query = "token_id=201"
+	listed := callLogHandler(t, GetUserLogs, 31, common.RoleCommonUser, query+"&page_size=1")[0]
+	require.Equal(t, true, listed["success"], listed)
+	page := listed["data"].(map[string]any)
+	assert.EqualValues(t, 2, page["total"])
+	require.Len(t, page["items"], 1)
+	assert.Equal(t, []any{"match", "older"}, exportedRequestIds(callLogHandler(t, ExportAllLogs, 32, common.RoleAdminUser, query)))
+	assert.Equal(t, []any{"match"}, exportedRequestIds(callLogHandler(t, ExportUserLogs, 31, common.RoleCommonUser, query+"&token_name=shared")))
+	want := map[string]any{"quota": float64(11), "rpm": float64(1), "tpm": float64(10)}
+	assert.Equal(t, want, callLogHandler(t, GetLogsStat, 32, common.RoleAdminUser, query)[0]["data"])
+	assert.Equal(t, want, callLogHandler(t, GetLogsSelfStat, 31, common.RoleCommonUser, query)[0]["data"])
+	assert.Equal(t, map[string]any{"quota": float64(0), "rpm": float64(0), "tpm": float64(0)}, callLogHandler(t, GetLogsSelfStat, 32, common.RoleCommonUser, query)[0]["data"])
+	assert.Empty(t, exportedRequestIds(callLogHandler(t, ExportUserLogs, 32, common.RoleCommonUser, query)))
+	for _, handler := range []gin.HandlerFunc{GetAllLogs, GetLogsStat, ExportAllLogs} {
+		assert.Equal(t, false, callLogHandler(t, handler, 32, common.RoleAdminUser, "token_id=invalid")[0]["success"])
 	}
 }
 

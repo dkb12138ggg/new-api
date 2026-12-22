@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 func applyExplicitLogTextFilter(tx *gorm.DB, column string, value string) (*gorm.DB, error) {
@@ -478,7 +479,32 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 	}
 }
 
-// LogFilter is the usage-log search shared by the log list and the log export.
+// ResolveLogTokenID includes soft-deleted keys so their historical logs remain searchable.
+// A nil owner is only used by all-user searches. Zero means no matching key.
+func ResolveLogTokenID(ctx context.Context, key string, owner *int) (int, error) {
+	key = strings.TrimPrefix(strings.TrimSpace(key), "sk-")
+	if key == "" || len(key) > 128 {
+		return 0, nil
+	}
+	// Keep the key out of SQL traces even when debug logging is enabled.
+	tx := DB.Session(&gorm.Session{Context: ctx, Logger: gormlogger.Discard}).Unscoped().
+		Where(map[string]any{"key": key})
+	if owner != nil {
+		tx = tx.Where("user_id = ?", *owner)
+	}
+	var token Token
+	if err := tx.Select("id", "key").Limit(1).Find(&token).Error; err != nil {
+		common.SysError(common.LogText("failed to resolve token usage key: %s", sanitizeDBError(err).Error()))
+		return 0, common.NewMessage("Failed to query logs")
+	}
+	// Some database collations compare keys case-insensitively.
+	if token.Key != key {
+		return 0, nil
+	}
+	return token.Id, nil
+}
+
+// LogFilter is the usage-log search shared by the log list, statistics and export.
 // Username and Channel are administrator filters.
 type LogFilter struct {
 	Type              int
@@ -487,6 +513,7 @@ type LogFilter struct {
 	ModelName         string
 	Username          string
 	TokenName         string
+	TokenID           *int
 	Channel           int
 	Group             string
 	RequestId         string
@@ -494,18 +521,8 @@ type LogFilter struct {
 }
 
 func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
-	var err error
 	if f.Type != LogTypeUnknown {
 		tx = tx.Where("logs.type = ?", f.Type)
-	}
-	if tx, err = applyExplicitLogTextFilter(tx, "logs.model_name", f.ModelName); err != nil {
-		return nil, err
-	}
-	if tx, err = applyExplicitLogTextFilter(tx, "logs.username", f.Username); err != nil {
-		return nil, err
-	}
-	if f.TokenName != "" {
-		tx = tx.Where("logs.token_name = ?", f.TokenName)
 	}
 	if f.RequestId != "" {
 		tx = tx.Where("logs.request_id = ?", f.RequestId)
@@ -518,6 +535,24 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	}
 	if f.EndTimestamp != 0 {
 		tx = tx.Where("logs.created_at <= ?", f.EndTimestamp)
+	}
+	return f.applyUsageFilters(tx)
+}
+
+// Usage totals and live rates share the same model, user, key and channel filters.
+func (f LogFilter) applyUsageFilters(tx *gorm.DB) (*gorm.DB, error) {
+	var err error
+	if tx, err = applyExplicitLogTextFilter(tx, "logs.model_name", f.ModelName); err != nil {
+		return nil, err
+	}
+	if tx, err = applyExplicitLogTextFilter(tx, "logs.username", f.Username); err != nil {
+		return nil, err
+	}
+	if f.TokenName != "" {
+		tx = tx.Where("logs.token_name = ?", f.TokenName)
+	}
+	if f.TokenID != nil {
+		tx = tx.Where("logs.token_id = ?", *f.TokenID)
 	}
 	if f.Channel != 0 {
 		tx = tx.Where("logs.channel_id = ?", f.Channel)
@@ -786,25 +821,14 @@ func GetTokenUsageByKey(ctx context.Context, filter TokenUsageByKeyFilter) ([]To
 	}
 
 	if filter.ExactKey != "" {
-		key := strings.TrimPrefix(filter.ExactKey, "sk-")
-		keyColumn := commonKeyCol
-		if keyColumn == "" {
-			if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-				keyColumn = `"key"`
-			} else {
-				keyColumn = "`key`"
-			}
-		}
-		var token Token
-		result := DB.Unscoped().Model(&Token{}).Select("id").Where(keyColumn+" = ?", key).Limit(1).Find(&token)
-		if result.Error != nil {
-			common.SysError(common.LogText("failed to resolve token usage key: %s", result.Error.Error()))
+		tokenID, err := ResolveLogTokenID(ctx, filter.ExactKey, nil)
+		if err != nil {
 			return nil, 0, common.NewMessage("Failed to query statistics")
 		}
-		if result.RowsAffected == 0 {
+		if tokenID == 0 {
 			return []TokenUsageByKey{}, 0, nil
 		}
-		filter.TokenID = &token.Id
+		filter.TokenID = &tokenID
 	}
 
 	baseQuery := LOG_DB.WithContext(ctx).Model(&Log{}).
@@ -935,48 +959,25 @@ func GetTokenUsageByKey(ctx context.Context, filter TokenUsageByKeyFilter) ([]To
 	return rows, total, nil
 }
 
-func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
-	tx := LOG_DB.Table("logs").Select("COALESCE(sum(quota), 0) quota")
-
-	// 为rpm和tpm创建单独的查询
-	rpmTpmQuery := LOG_DB.Table("logs").Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm")
-
-	if tx, err = applyExplicitLogTextFilter(tx, "username", username); err != nil {
+func SumUsedQuota(filter LogFilter, userID *int) (stat Stat, err error) {
+	base, err := filter.applyUsageFilters(LOG_DB.Table("logs").Where("logs.type = ?", LogTypeConsume))
+	if err != nil {
 		return stat, err
 	}
-	if rpmTpmQuery, err = applyExplicitLogTextFilter(rpmTpmQuery, "username", username); err != nil {
-		return stat, err
+	if userID != nil {
+		base = base.Where("logs.user_id = ?", *userID)
 	}
-	if tokenName != "" {
-		tx = tx.Where("token_name = ?", tokenName)
-		rpmTpmQuery = rpmTpmQuery.Where("token_name = ?", tokenName)
+	// Quota covers the selected period. Rates always cover the last minute.
+	base = base.Session(&gorm.Session{})
+	tx := base.Select("COALESCE(sum(quota), 0) quota")
+	if filter.StartTimestamp != 0 {
+		tx = tx.Where("created_at >= ?", filter.StartTimestamp)
 	}
-	if startTimestamp != 0 {
-		tx = tx.Where("created_at >= ?", startTimestamp)
+	if filter.EndTimestamp != 0 {
+		tx = tx.Where("created_at <= ?", filter.EndTimestamp)
 	}
-	if endTimestamp != 0 {
-		tx = tx.Where("created_at <= ?", endTimestamp)
-	}
-	if tx, err = applyExplicitLogTextFilter(tx, "model_name", modelName); err != nil {
-		return stat, err
-	}
-	if rpmTpmQuery, err = applyExplicitLogTextFilter(rpmTpmQuery, "model_name", modelName); err != nil {
-		return stat, err
-	}
-	if channel != 0 {
-		tx = tx.Where("channel_id = ?", channel)
-		rpmTpmQuery = rpmTpmQuery.Where("channel_id = ?", channel)
-	}
-	if group != "" {
-		tx = tx.Where(logGroupCol+" = ?", group)
-		rpmTpmQuery = rpmTpmQuery.Where(logGroupCol+" = ?", group)
-	}
-
-	tx = tx.Where("type = ?", LogTypeConsume)
-	rpmTpmQuery = rpmTpmQuery.Where("type = ?", LogTypeConsume)
-
-	// 只统计最近60秒的rpm和tpm
-	rpmTpmQuery = rpmTpmQuery.Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix())
+	rpmTpmQuery := base.Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm").
+		Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix())
 
 	// 执行查询
 	if err := tx.Scan(&stat).Error; err != nil {

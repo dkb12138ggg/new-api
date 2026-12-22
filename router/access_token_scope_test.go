@@ -155,13 +155,14 @@ func TestDashboardLogStatisticsRequireAdminReadAccess(t *testing.T) {
 	engine := gin.New()
 	SetApiRouter(engine)
 	for _, tc := range []struct {
-		name, scope string
-		role, want  int
+		name, scope          string
+		role, want, wantSelf int
 	}{
-		{"guest", "", 0, http.StatusUnauthorized},
-		{"member", "log:read", common.RoleCommonUser, http.StatusForbidden},
-		{"admin-profile", "profile:read", common.RoleAdminUser, http.StatusForbidden},
-		{"admin-log", "log:read", common.RoleAdminUser, http.StatusOK},
+		{"guest", "", 0, http.StatusUnauthorized, http.StatusUnauthorized},
+		{"member", "log:read", common.RoleCommonUser, http.StatusForbidden, http.StatusForbidden},
+		{"my-usage", "usage:read", common.RoleCommonUser, http.StatusForbidden, http.StatusOK},
+		{"admin-profile", "profile:read", common.RoleAdminUser, http.StatusForbidden, http.StatusForbidden},
+		{"admin-log", "log:read", common.RoleAdminUser, http.StatusOK, http.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var authorization string
@@ -206,6 +207,21 @@ func TestDashboardLogStatisticsRequireAdminReadAccess(t *testing.T) {
 				assert.Equal(t, http.StatusForbidden, payloadResponse.Code)
 			}
 			assert.Contains(t, payloadResponse.Header().Get("Cache-Control"), "no-store")
+
+			for path, want := range map[string]int{
+				"/api/log/resolve-key":      tc.want,
+				"/api/log/self/resolve-key": tc.wantSelf,
+			} {
+				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"key":"sk-unknown"}`))
+				req.Header.Set("Authorization", authorization)
+				recorder := httptest.NewRecorder()
+				engine.ServeHTTP(recorder, req)
+				assert.Equal(t, want, recorder.Code, path)
+				assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store", path)
+				if want == http.StatusOK {
+					assert.Contains(t, recorder.Body.String(), "No keys found", path)
+				}
+			}
 
 			for _, path := range []string{"/api/data/perf-metrics/summary", "/api/log/token-usage?days=1"} {
 				req := httptest.NewRequest(http.MethodGet, path, nil)

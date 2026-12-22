@@ -332,6 +332,8 @@ func SetApiRouter(router *gin.Engine) {
 		logRoute := apiRouter.Group("/log")
 		logRoute.GET("/", middleware.AdminAuth(), controller.GetAllLogs)
 		logRoute.GET("/stat", middleware.AdminAuth(), controller.GetLogsStat)
+		logRoute.POST("/resolve-key", middleware.DisableCache(), middleware.AdminAuth(), middleware.SearchRateLimit(), controller.ResolveLogKey)
+		logRoute.POST("/self/resolve-key", middleware.DisableCache(), middleware.UserAuth(), middleware.SearchRateLimit(), controller.ResolveUserLogKey)
 		logRoute.GET("/token-usage", middleware.DisableCache(), middleware.AdminAuth(), middleware.SearchRateLimit(), controller.GetAllTokenUsage)
 		logRoute.GET("/token-usage/by-key", middleware.DisableCache(), middleware.AdminAuth(), middleware.SearchRateLimit(), controller.GetTokenUsageByKey)
 		logRoute.GET("/self/stat", middleware.UserAuth(), controller.GetLogsSelfStat)

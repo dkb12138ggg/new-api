@@ -16,8 +16,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { z } from 'zod'
+
 import { api, getFreshAuthHeaders, type ApiRequestConfig } from '@/lib/api'
-import { createServerError } from '@/lib/server-error-message'
+import {
+  createServerError,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
 
 import type { UsageLog } from './data/schema'
 import { buildQueryParams } from './lib/query-params'
@@ -73,6 +78,22 @@ async function fetchLogStats<T>(
 // ============================================================================
 // Common Log APIs
 // ============================================================================
+
+export async function resolveLogKey(
+  key: string,
+  isAdmin: boolean,
+  signal: AbortSignal
+): Promise<number> {
+  const response = await api.post(
+    `${buildApiPath('/api/log', isAdmin)}/resolve-key`,
+    { key },
+    { signal }
+  )
+  return z
+    .int()
+    .positive()
+    .parse(requireServerSuccess(response.data).data?.token_id)
+}
 
 export const getAllLogs = (params: GetLogsParams = {}) =>
   fetchLogs('/api/log', params, true)

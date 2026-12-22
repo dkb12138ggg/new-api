@@ -13,9 +13,12 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// logFilterFromQuery reads the log search shared by the log list and the log
-// export. Username and channel are read only for administrators.
-func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
+// The log list, statistics and export accept the same token ID filter.
+func logFilterFromQuery(c *gin.Context, admin bool) (model.LogFilter, bool) {
+	tokenID, ok := tokenUsageIDFilter(c)
+	if !ok {
+		return model.LogFilter{}, false
+	}
 	logType, _ := strconv.Atoi(c.Query("type"))
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
@@ -25,6 +28,7 @@ func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
 		EndTimestamp:      endTimestamp,
 		ModelName:         c.Query("model_name"),
 		TokenName:         c.Query("token_name"),
+		TokenID:           tokenID,
 		Group:             c.Query("group"),
 		RequestId:         c.Query("request_id"),
 		UpstreamRequestId: c.Query("upstream_request_id"),
@@ -33,7 +37,36 @@ func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
 		filter.Username = c.Query("username")
 		filter.Channel, _ = strconv.Atoi(c.Query("channel"))
 	}
-	return filter
+	return filter, true
+}
+
+func ResolveLogKey(c *gin.Context) {
+	resolveLogKey(c, nil)
+}
+
+func ResolveUserLogKey(c *gin.Context) {
+	userID := c.GetInt("id")
+	resolveLogKey(c, &userID)
+}
+
+func resolveLogKey(c *gin.Context, owner *int) {
+	var input struct {
+		Key string `json:"key"`
+	}
+	if err := common.DecodeJsonBody(http.MaxBytesReader(c.Writer, c.Request.Body, 1024), &input); err != nil {
+		common.ApiErrorT(c, "Invalid request body.")
+		return
+	}
+	tokenID, err := model.ResolveLogTokenID(c.Request.Context(), input.Key, owner)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if tokenID == 0 {
+		common.ApiErrorT(c, "No keys found")
+		return
+	}
+	common.ApiSuccess(c, gin.H{"token_id": tokenID})
 }
 
 // limitLogTimeRange returns the start of a log or dashboard search kept within
@@ -56,7 +89,11 @@ func limitLogTimeRange(startTimestamp int64, endTimestamp int64) (int64, error) 
 
 func GetAllLogs(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
-	logs, total, err := model.GetAllLogs(logFilterFromQuery(c, true), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	filter, ok := logFilterFromQuery(c, true)
+	if !ok {
+		return
+	}
+	logs, total, err := model.GetAllLogs(filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -74,7 +111,10 @@ func GetAllLogs(c *gin.Context) {
 
 func GetUserLogs(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
-	filter := logFilterFromQuery(c, false)
+	filter, ok := logFilterFromQuery(c, false)
+	if !ok {
+		return
+	}
 	if c.GetInt("role") < common.RoleAdminUser {
 		startTimestamp, err := limitLogTimeRange(filter.StartTimestamp, filter.EndTimestamp)
 		if err != nil {
@@ -113,7 +153,10 @@ func ExportUserLogs(c *gin.Context) {
 // one export at a time, and every export stays within the longest log time
 // range.
 func exportLogs(c *gin.Context, all bool) {
-	filter := logFilterFromQuery(c, all)
+	filter, ok := logFilterFromQuery(c, all)
+	if !ok {
+		return
+	}
 	startTimestamp, err := limitLogTimeRange(filter.StartTimestamp, filter.EndTimestamp)
 	if err != nil {
 		common.ApiError(c, err)
@@ -201,63 +244,36 @@ func GetLogByKey(c *gin.Context) {
 }
 
 func GetLogsStat(c *gin.Context) {
-	logType, _ := strconv.Atoi(c.Query("type"))
-	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
-	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
-	tokenName := c.Query("token_name")
-	username := c.Query("username")
-	modelName := c.Query("model_name")
-	channel, _ := strconv.Atoi(c.Query("channel"))
-	group := c.Query("group")
-	stat, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	//tokenNum := model.SumUsedToken(logType, startTimestamp, endTimestamp, modelName, username, "")
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data": gin.H{
-			"quota": stat.Quota,
-			"rpm":   stat.Rpm,
-			"tpm":   stat.Tpm,
-		},
-	})
-	return
+	getLogsStat(c, true)
 }
 
 func GetLogsSelfStat(c *gin.Context) {
-	username := c.GetString("username")
-	logType, _ := strconv.Atoi(c.Query("type"))
-	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
-	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
-	if c.GetInt("role") < common.RoleAdminUser {
-		var err error
-		if startTimestamp, err = limitLogTimeRange(startTimestamp, endTimestamp); err != nil {
-			common.ApiError(c, err)
-			return
+	getLogsStat(c, false)
+}
+
+func getLogsStat(c *gin.Context, all bool) {
+	filter, ok := logFilterFromQuery(c, all)
+	if !ok {
+		return
+	}
+	var owner *int
+	if !all {
+		userID := c.GetInt("id")
+		owner = &userID
+		filter.Channel, _ = strconv.Atoi(c.Query("channel"))
+		if c.GetInt("role") < common.RoleAdminUser {
+			start, err := limitLogTimeRange(filter.StartTimestamp, filter.EndTimestamp)
+			if err != nil {
+				common.ApiError(c, err)
+				return
+			}
+			filter.StartTimestamp = start
 		}
 	}
-	tokenName := c.Query("token_name")
-	modelName := c.Query("model_name")
-	channel, _ := strconv.Atoi(c.Query("channel"))
-	group := c.Query("group")
-	quotaNum, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+	stat, err := model.SumUsedQuota(filter, owner)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	//tokenNum := model.SumUsedToken(logType, startTimestamp, endTimestamp, modelName, username, tokenName)
-	c.JSON(200, gin.H{
-		"success": true,
-		"message": "",
-		"data": gin.H{
-			"quota": quotaNum.Quota,
-			"rpm":   quotaNum.Rpm,
-			"tpm":   quotaNum.Tpm,
-			//"token": tokenNum,
-		},
-	})
-	return
+	common.ApiSuccess(c, stat)
 }
